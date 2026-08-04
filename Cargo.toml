@@ -1,0 +1,15 @@
+[package]
+name = "arib-caption"
+version = "0.1.0"
+edition = "2021"
+description = "ARIB STD-B24 closed caption decoder (ISDB caption / superimpose PES → caption model), pure Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/DuckFeather10086/libaribcaption-rs"
+
+[lib]
+name = "arib_caption"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arib-caption"
+path = "src/bin/arib-caption.rs"
