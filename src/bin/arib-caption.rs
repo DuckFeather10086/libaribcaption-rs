@@ -1,29 +1,31 @@
-//! `arib-caption` — read a transport stream, report what its caption stream
-//! carries.
+//! `arib-caption` — decode the captions of a transport stream.
 //!
 //! Usage:
-//!   arib-caption text [--pid 0x130] [--limit N] < stream.ts
-//!   arib-caption dump [--pid 0x130] [--limit N] < stream.ts
-//!   arib-caption pids < stream.ts
+//!   arib-caption text  [--pid 0x130] [--limit N] < stream.ts
+//!   arib-caption vtt   [--pid 0x130]             < stream.ts > subs.vtt
+//!   arib-caption cues  [--pid 0x130]             < stream.ts
+//!   arib-caption dump  [--pid 0x130] [--limit N] < stream.ts
+//!   arib-caption pids                            < stream.ts
 //!
-//! With no `--pid` the caption PID is found in the PMT, which is what a caller
-//! feeding a live service stream wants: the PID differs per service, and the
-//! superimpose stream looks identical apart from its component tag.
+//! `text` is for reading, `vtt` writes a subtitle file for a recording, `cues`
+//! streams one JSON object per cue for a program that is segmenting a live
+//! stream, and `dump` shows the data groups underneath — which is what to look
+//! at when the text comes out empty.
 //!
-//! `text` decodes captions; `dump` shows the structure underneath them (one
-//! line per data group), which is what to look at when a stream decodes to
-//! nothing.
+//! With no `--pid` the caption PID comes from the PMT: it differs per service,
+//! and the superimpose stream looks identical apart from its component tag.
 
 use std::io::{self, Read, Write};
 
-use arib_caption::model::{CaptionKind, Duration};
+use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind};
-use arib_caption::ts::{PacketSplitter, PesAssembler, ServiceScanner};
+use arib_caption::render::vtt::{self, Cue, CueStream};
+use arib_caption::ts::{PacketSplitter, PesAssembler, PesPacket, ServiceScanner};
 use arib_caption::{Decoder, Options};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let command = args.first().map(String::as_str).unwrap_or("dump");
+    let command = args.first().map(String::as_str).unwrap_or("text");
     let mut pid: Option<u16> = None;
     let mut limit: Option<usize> = None;
 
@@ -54,6 +56,8 @@ fn main() {
 
     match command {
         "text" => text(pid, limit),
+        "vtt" => write_vtt(pid),
+        "cues" => cues(pid),
         "dump" => dump(pid, limit),
         "pids" => pids(),
         "-h" | "--help" => usage(),
@@ -63,6 +67,8 @@ fn main() {
 
 fn usage() {
     println!("arib-caption text [--pid 0x130] [--limit N] < stream.ts");
+    println!("arib-caption vtt  [--pid 0x130] < stream.ts > subs.vtt");
+    println!("arib-caption cues [--pid 0x130] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption pids < stream.ts");
 }
@@ -81,8 +87,139 @@ fn parse_u16(s: &str) -> Option<u16> {
     }
 }
 
-/// Read the whole stream once, printing the caption and superimpose PIDs the
-/// PMT declares.
+// ── commands ────────────────────────────────────────────────────────
+
+/// Captions as lines a person can read, with their timing and what the
+/// decoder found in them.
+fn text(pid: Option<u16>, limit: Option<usize>) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut shown = 0usize;
+
+    let stats = for_each_caption(pid, |caption| {
+        let pts = caption
+            .pts_ms
+            .map(vtt::timestamp)
+            .unwrap_or_else(|| "--:--:--.---".into());
+        let dur = match caption.duration {
+            Duration::Indefinite => "until next".to_string(),
+            Duration::Millis(ms) => format!("{:.1}s", ms as f32 / 1000.0),
+        };
+        let mut flags = Vec::new();
+        if caption.clear_screen {
+            flags.push("clear".to_string());
+        }
+        if !caption.drcs.is_empty() {
+            flags.push(format!("drcs={}", caption.drcs.len()));
+        }
+        let ruby = caption.regions.iter().filter(|r| r.is_ruby).count();
+        if ruby > 0 {
+            flags.push(format!("ruby={ruby}"));
+        }
+        let flags = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(" "))
+        };
+        // Where the text sits in the caption plane. Worth printing: everything
+        // a renderer does with position depends on it, and it is invisible in
+        // the text itself.
+        let at = caption
+            .regions
+            .iter()
+            .filter(|r| !r.is_ruby)
+            .map(|r| format!("{},{}", r.x, r.y))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            out,
+            "{pts} +{dur} {}x{} at={at}{flags} {}",
+            caption.plane_width,
+            caption.plane_height,
+            caption.text.replace('\n', " / ")
+        );
+        shown += 1;
+        !matches!(limit, Some(n) if shown >= n)
+    });
+
+    let _ = writeln!(out, "# {shown} captions, {} errors", stats.errors);
+}
+
+/// A WebVTT file for the whole stream — the sidecar form, for a recording.
+fn write_vtt(pid: Option<u16>) {
+    let mut stream = CueStream::new();
+    let mut cues: Vec<Cue> = Vec::new();
+    for_each_caption(pid, |caption| {
+        if let Some(cue) = stream.push(&caption) {
+            cues.push(cue);
+        }
+        true
+    });
+    if let Some(cue) = stream.flush() {
+        cues.push(cue);
+    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(vtt::to_file(&cues).as_bytes());
+    eprintln!("arib-caption: {} cues", cues.len());
+}
+
+/// One JSON object per cue, flushed as each cue closes.
+///
+/// This is the live form: a segmenter that owns the playlist reads these and
+/// writes the WebVTT segments itself, because only it knows where the segment
+/// boundaries are.
+fn cues(pid: Option<u16>) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut stream = CueStream::new();
+
+    let emit = |out: &mut dyn Write, cue: &Cue| {
+        // Four fields and no dependency: escape what JSON requires and nothing
+        // more.
+        let _ = writeln!(
+            out,
+            r#"{{"start_ms":{},"end_ms":{},"top":{},"text":"{}"}}"#,
+            cue.start_ms,
+            cue.end_ms,
+            cue.top,
+            json_escape(&cue.text)
+        );
+        // A consumer is waiting on this line to write a segment; buffering it
+        // until the next caption arrives would put the subtitle a caption late.
+        let _ = out.flush();
+    };
+
+    for_each_caption(pid, |caption| {
+        if let Some(cue) = stream.push(&caption) {
+            emit(&mut out, &cue);
+        }
+        true
+    });
+    if let Some(cue) = stream.flush() {
+        emit(&mut out, &cue);
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The caption and superimpose PIDs the PMT declares.
 fn pids() {
     let mut scanner = ServiceScanner::new();
     for_each_packet(|packet| {
@@ -93,8 +230,8 @@ fn pids() {
         eprintln!("arib-caption: no caption stream in the PMT");
         std::process::exit(1);
     }
-    let out = io::stdout();
-    let mut out = out.lock();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
     for s in scanner.streams() {
         let kind = if s.is_superimpose() {
             "superimpose"
@@ -113,198 +250,69 @@ fn pids() {
     }
 }
 
-/// Decode captions and print them: PTS, duration, and the text.
-fn text(pid: Option<u16>, limit: Option<usize>) {
-    let mut scanner = ServiceScanner::new();
-    let mut assembler = pid.map(PesAssembler::new);
-    let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-    let mut shown = 0usize;
-    let mut errors = 0usize;
+/// One line per data group: what it is, when it plays, what it holds.
+fn dump(pid: Option<u16>, limit: Option<usize>) {
     let stdout = io::stdout();
     let mut out = stdout.lock();
-
-    for_each_packet(|packet| {
-        if assembler.is_none() {
-            scanner.push(packet);
-            if let Some(found) = scanner.caption_pid() {
-                assembler = Some(PesAssembler::new(found));
-            }
-        }
-        let Some(asm) = assembler.as_mut() else {
-            return true;
-        };
-        let Some(pes_packet) = asm.push(packet) else {
-            return true;
-        };
-        match decoder.decode(&pes_packet.payload, pes_packet.pts_ms()) {
-            Ok(None) => {}
-            Ok(Some(caption)) => {
-                let pts = caption
-                    .pts_ms
-                    .map(|ms| {
-                        format!(
-                            "{:02}:{:02}:{:02}.{:03}",
-                            ms / 3_600_000,
-                            (ms / 60_000) % 60,
-                            (ms / 1000) % 60,
-                            ms % 1000
-                        )
-                    })
-                    .unwrap_or_else(|| "--:--:--.---".into());
-                let dur = match caption.duration {
-                    Duration::Indefinite => "until next".to_string(),
-                    Duration::Millis(ms) => format!("{:.1}s", ms as f32 / 1000.0),
-                };
-                let mut flags = Vec::new();
-                if caption.clear_screen {
-                    flags.push("clear".to_string());
-                }
-                if !caption.drcs.is_empty() {
-                    flags.push(format!("drcs={}", caption.drcs.len()));
-                }
-                let ruby = caption.regions.iter().filter(|r| r.is_ruby).count();
-                if ruby > 0 {
-                    flags.push(format!("ruby={ruby}"));
-                }
-                let flags = if flags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", flags.join(" "))
-                };
-                let body = caption.text.replace('\n', " / ");
-                let _ = writeln!(
-                    out,
-                    "{pts} +{dur} {}x{} regions={}{flags} {body}",
-                    caption.plane_width,
-                    caption.plane_height,
-                    caption.regions.len(),
-                    );
-                shown += 1;
-                if let Some(limit) = limit {
-                    if shown >= limit {
-                        return false;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = writeln!(out, "!! {e}");
-                errors += 1;
-            }
-        }
-        true
-    });
-
-    if assembler.is_none() {
-        eprintln!("arib-caption: no caption stream found (try --pid)");
-        std::process::exit(1);
-    }
-    let _ = writeln!(out, "# {shown} captions, {errors} errors");
-}
-
-fn dump(pid: Option<u16>, limit: Option<usize>) {
-    let mut scanner = ServiceScanner::new();
-    let mut assembler = pid.map(PesAssembler::new);
     let mut groups = 0usize;
     let mut errors = 0usize;
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
 
-    for_each_packet(|packet| {
-        if assembler.is_none() {
-            scanner.push(packet);
-            if let Some(found) = scanner.caption_pid() {
-                let _ = writeln!(out, "# caption pid 0x{found:04x} (from PMT)");
-                assembler = Some(PesAssembler::new(found));
+    for_each_pes(pid, |packet| {
+        let parsed = match pes::parse(&packet.payload) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(out, "!! {e} ({} bytes)", packet.payload.len());
+                errors += 1;
+                return true;
             }
-        }
-        let Some(asm) = assembler.as_mut() else {
-            return true;
         };
-        if let Some(packet) = asm.push(packet) {
-            match report(&mut out, &packet) {
-                Ok(()) => groups += 1,
-                Err(()) => errors += 1,
+        groups += 1;
+        let pts = packet
+            .pts_ms()
+            .map(|ms| format!("{}.{:03}", ms / 1000, ms % 1000))
+            .unwrap_or_else(|| "-".into());
+        let seq = match parsed.header.group {
+            pes::Group::A => 'A',
+            pes::Group::B => 'B',
+        };
+        match &parsed.group {
+            DataGroup::Management(m) => {
+                let langs: Vec<String> = m
+                    .languages
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "{}(id={} fmt={} tcs={} dmf=0x{:x})",
+                            String::from_utf8_lossy(&l.iso639),
+                            l.language_id,
+                            l.format,
+                            l.tcs,
+                            l.dmf
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "pts={pts} seq={seq} mgmt tmd={:?} langs=[{}] {}",
+                    m.tmd,
+                    langs.join(" "),
+                    units(m.units())
+                );
             }
-            if let Some(limit) = limit {
-                if groups >= limit {
-                    return false;
-                }
+            DataGroup::Statement(s) => {
+                let _ = writeln!(
+                    out,
+                    "pts={pts} seq={seq} stmt lang={} tmd={:?} {}",
+                    s.language_id,
+                    s.tmd,
+                    units(s.units())
+                );
             }
         }
-        true
+        !matches!(limit, Some(n) if groups >= n)
     });
 
-    if let Some(asm) = assembler.as_mut() {
-        if let Some(packet) = asm.flush() {
-            match report(&mut out, &packet) {
-                Ok(()) => groups += 1,
-                Err(()) => errors += 1,
-            }
-        }
-        let _ = writeln!(
-            out,
-            "# {groups} data groups, {errors} unparseable, {} discontinuities",
-            asm.discontinuities
-        );
-    } else {
-        eprintln!("arib-caption: no caption stream found (try --pid)");
-        std::process::exit(1);
-    }
-}
-
-/// One line per data group: what it is, when it plays, what it holds.
-fn report(out: &mut impl Write, packet: &arib_caption::ts::PesPacket) -> Result<(), ()> {
-    let parsed = match pes::parse(&packet.payload) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(out, "!! {e} ({} bytes)", packet.payload.len());
-            return Err(());
-        }
-    };
-    let pts = packet
-        .pts_ms()
-        .map(|ms| format!("{}.{:03}", ms / 1000, ms % 1000))
-        .unwrap_or_else(|| "-".into());
-    let seq = match parsed.header.group {
-        pes::Group::A => 'A',
-        pes::Group::B => 'B',
-    };
-
-    match &parsed.group {
-        DataGroup::Management(m) => {
-            let langs: Vec<String> = m
-                .languages
-                .iter()
-                .map(|l| {
-                    format!(
-                        "{}(id={} fmt={} tcs={} dmf=0x{:x})",
-                        String::from_utf8_lossy(&l.iso639),
-                        l.language_id,
-                        l.format,
-                        l.tcs,
-                        l.dmf
-                    )
-                })
-                .collect();
-            let _ = writeln!(
-                out,
-                "pts={pts} seq={seq} mgmt tmd={:?} langs=[{}] {}",
-                m.tmd,
-                langs.join(" "),
-                units(m.units())
-            );
-        }
-        DataGroup::Statement(s) => {
-            let _ = writeln!(
-                out,
-                "pts={pts} seq={seq} stmt lang={} tmd={:?} {}",
-                s.language_id,
-                s.tmd,
-                units(s.units())
-            );
-        }
-    }
-    Ok(())
+    let _ = writeln!(out, "# {groups} data groups, {errors} unparseable");
 }
 
 fn units(iter: pes::DataUnits<'_>) -> String {
@@ -331,6 +339,67 @@ fn units(iter: pes::DataUnits<'_>) -> String {
         "units=-".into()
     } else {
         format!("units={}", parts.join(","))
+    }
+}
+
+// ── plumbing ────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Stats {
+    errors: usize,
+}
+
+/// Decode captions from stdin, handing each to `f` until it returns false.
+fn for_each_caption(pid: Option<u16>, mut f: impl FnMut(Caption) -> bool) -> Stats {
+    let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+    let mut stats = Stats::default();
+    for_each_pes(pid, |packet| {
+        match decoder.decode(&packet.payload, packet.pts_ms()) {
+            Ok(Some(caption)) => f(caption),
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!("arib-caption: {e}");
+                stats.errors += 1;
+                true
+            }
+        }
+    });
+    stats
+}
+
+/// Reassemble the caption PID's PES packets from stdin, finding the PID in the
+/// PMT if one was not given.
+fn for_each_pes(pid: Option<u16>, mut f: impl FnMut(&PesPacket) -> bool) {
+    let mut scanner = ServiceScanner::new();
+    let mut assembler = pid.map(PesAssembler::new);
+    let mut found_any = assembler.is_some();
+
+    for_each_packet(|packet| {
+        if assembler.is_none() {
+            scanner.push(packet);
+            if let Some(found) = scanner.caption_pid() {
+                eprintln!("arib-caption: caption pid 0x{found:04x} (from PMT)");
+                assembler = Some(PesAssembler::new(found));
+                found_any = true;
+            }
+        }
+        let Some(asm) = assembler.as_mut() else {
+            return true;
+        };
+        match asm.push(packet) {
+            Some(pes_packet) => f(&pes_packet),
+            None => true,
+        }
+    });
+
+    if let Some(asm) = assembler.as_mut() {
+        if let Some(pes_packet) = asm.flush() {
+            f(&pes_packet);
+        }
+    }
+    if !found_any {
+        eprintln!("arib-caption: no caption stream found (try --pid)");
+        std::process::exit(1);
     }
 }
 

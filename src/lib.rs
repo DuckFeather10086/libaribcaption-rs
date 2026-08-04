@@ -24,6 +24,7 @@ pub mod b24;
 pub mod decoder;
 pub mod model;
 pub mod pes;
+pub mod render;
 pub mod ts;
 
 pub use decoder::{DecodeError, Decoder, Options};
