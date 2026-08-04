@@ -2,6 +2,7 @@
 //! carries.
 //!
 //! Usage:
+//!   arib-caption text [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption dump [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption pids < stream.ts
 //!
@@ -9,14 +10,16 @@
 //! feeding a live service stream wants: the PID differs per service, and the
 //! superimpose stream looks identical apart from its component tag.
 //!
-//! This is the data-layer tool. It does not decode text yet — that arrives with
-//! the statement-body decoder — so what it prints is structure: one line per
-//! data group, with its PTS, kind, and data units.
+//! `text` decodes captions; `dump` shows the structure underneath them (one
+//! line per data group), which is what to look at when a stream decodes to
+//! nothing.
 
 use std::io::{self, Read, Write};
 
+use arib_caption::model::{CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind};
 use arib_caption::ts::{PacketSplitter, PesAssembler, ServiceScanner};
+use arib_caption::{Decoder, Options};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +53,7 @@ fn main() {
     }
 
     match command {
+        "text" => text(pid, limit),
         "dump" => dump(pid, limit),
         "pids" => pids(),
         "-h" | "--help" => usage(),
@@ -58,6 +62,7 @@ fn main() {
 }
 
 fn usage() {
+    println!("arib-caption text [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption pids < stream.ts");
 }
@@ -106,6 +111,94 @@ fn pids() {
             s.pid, s.service_id, tag, kind
         );
     }
+}
+
+/// Decode captions and print them: PTS, duration, and the text.
+fn text(pid: Option<u16>, limit: Option<usize>) {
+    let mut scanner = ServiceScanner::new();
+    let mut assembler = pid.map(PesAssembler::new);
+    let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+    let mut shown = 0usize;
+    let mut errors = 0usize;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for_each_packet(|packet| {
+        if assembler.is_none() {
+            scanner.push(packet);
+            if let Some(found) = scanner.caption_pid() {
+                assembler = Some(PesAssembler::new(found));
+            }
+        }
+        let Some(asm) = assembler.as_mut() else {
+            return true;
+        };
+        let Some(pes_packet) = asm.push(packet) else {
+            return true;
+        };
+        match decoder.decode(&pes_packet.payload, pes_packet.pts_ms()) {
+            Ok(None) => {}
+            Ok(Some(caption)) => {
+                let pts = caption
+                    .pts_ms
+                    .map(|ms| {
+                        format!(
+                            "{:02}:{:02}:{:02}.{:03}",
+                            ms / 3_600_000,
+                            (ms / 60_000) % 60,
+                            (ms / 1000) % 60,
+                            ms % 1000
+                        )
+                    })
+                    .unwrap_or_else(|| "--:--:--.---".into());
+                let dur = match caption.duration {
+                    Duration::Indefinite => "until next".to_string(),
+                    Duration::Millis(ms) => format!("{:.1}s", ms as f32 / 1000.0),
+                };
+                let mut flags = Vec::new();
+                if caption.clear_screen {
+                    flags.push("clear".to_string());
+                }
+                if !caption.drcs.is_empty() {
+                    flags.push(format!("drcs={}", caption.drcs.len()));
+                }
+                let ruby = caption.regions.iter().filter(|r| r.is_ruby).count();
+                if ruby > 0 {
+                    flags.push(format!("ruby={ruby}"));
+                }
+                let flags = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(" "))
+                };
+                let body = caption.text.replace('\n', " / ");
+                let _ = writeln!(
+                    out,
+                    "{pts} +{dur} {}x{} regions={}{flags} {body}",
+                    caption.plane_width,
+                    caption.plane_height,
+                    caption.regions.len(),
+                    );
+                shown += 1;
+                if let Some(limit) = limit {
+                    if shown >= limit {
+                        return false;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "!! {e}");
+                errors += 1;
+            }
+        }
+        true
+    });
+
+    if assembler.is_none() {
+        eprintln!("arib-caption: no caption stream found (try --pid)");
+        std::process::exit(1);
+    }
+    let _ = writeln!(out, "# {shown} captions, {errors} errors");
 }
 
 fn dump(pid: Option<u16>, limit: Option<usize>) {

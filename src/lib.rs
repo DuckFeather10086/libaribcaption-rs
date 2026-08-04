@@ -20,8 +20,11 @@
 //! cross-compiles to arm64 as a one-liner and would rather not stop doing that
 //! for a subtitle track.
 
+pub mod b24;
+pub mod decoder;
 pub mod model;
 pub mod pes;
 pub mod ts;
 
+pub use decoder::{DecodeError, Decoder, Options};
 pub use model::{Caption, CaptionChar, CaptionKind, CaptionRegion, Drcs, Duration, Profile, Rgba};

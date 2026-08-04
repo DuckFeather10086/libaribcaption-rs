@@ -31,14 +31,20 @@ Implemented:
 - `pes` — the independent-PES layer: data group (management / statement),
   language info, writing format, TMD and OTM/STM timecodes, and the data unit
   loop (statement body, DRCS, bitmap, …).
-- `model` — the caption model the decoder will fill in.
+- `decoder` — the statement-body state machine: graphic set designation and
+  invocation, C0 / C1 / CSI control codes, the colour table, character sizes,
+  DRCS glyph definition, positioning, and region / ruby derivation.
+- `b24` — the coded character set: code sets, control codes, the CLUT, and the
+  conversion to Unicode including the ARIB additional symbols and their PUA
+  aliases.
+- `model` — what all of the above produces.
 
 Not yet:
 
-- `decoder` — the statement-body state machine: graphic set designation, C0 /
-  C1 / CSI control codes, colours, sizes, DRCS definition, region and ruby
-  derivation.
 - `render::{vtt,ass,bitmap}`.
+- DRCS glyph → Unicode replacement (a table keyed by the glyph's MD5). Until
+  then a DRCS character reads as 〓 in text and keeps its bitmap for a pixel
+  renderer.
 
 ## Using it
 
@@ -46,15 +52,28 @@ Not yet:
 # what caption streams does this service carry?
 arib-caption pids < recording.ts
 
-# structure of the caption stream: one line per data group
-arib-caption dump < recording.ts
+# the captions themselves
+arib-caption text < recording.ts
+
+# and the structure underneath, for when text comes out empty
 arib-caption dump --pid 0x130 --limit 20 < recording.ts
 ```
 
 ```text
+$ arib-caption text < recording.ts
+03:43:47.175 +until next 960x540 regions=1 [clear] 国内アーティスト楽曲の多くが➡
+03:43:49.243 +until next 960x540 regions=1 [clear] アニメ関連。
+03:43:51.379 +2.3s 960x540 regions=2 [clear] いまやアニソンは…
+03:44:06.194 +until next 960x540 regions=2 [clear ruby=1] 「MUSIC AWARDS JAPAN ２０２６」。
+
+$ arib-caption dump < recording.ts
 pts=13162.043 seq=A mgmt tmd=Free langs=[jpn(id=1 fmt=8 tcs=0 dmf=0xa)] units=-
 pts=13162.177 seq=A stmt lang=1 tmd=Free units=body(1),body(92)
 ```
+
+`+until next` is the common case and the reason a renderer cannot emit a cue
+the moment it decodes one: most ARIB captions have no end time and run until
+the next caption replaces them.
 
 ## Tests
 

@@ -13,3 +13,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "arib-caption"
 path = "src/bin/arib-caption.rs"
+
+[dependencies]
+# JIS X 0208 / 0213 plane 2 → Unicode, reached through EUC-JP's byte forms.
+# Cheaper than an 8000-entry table and it is the same trick libaribb24-rs uses.
+encoding_rs = "0.8"
+# DRCS glyphs are keyed by the MD5 of their bitmap, which is how a glyph gets
+# matched against a table of known ones.
+md5 = "0.7"

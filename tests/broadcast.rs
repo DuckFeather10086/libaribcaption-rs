@@ -6,8 +6,10 @@
 //! these check that the arithmetic matches what a broadcaster actually sends,
 //! which is where every assumption in this crate has failed so far.
 
+use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind, Tmd};
 use arib_caption::ts::{PacketSplitter, PesAssembler, ServiceScanner, TS_PACKET_SIZE};
+use arib_caption::{Decoder, Options};
 
 const CAPTION_TS: &[u8] = include_bytes!("fixtures/caption.ts");
 const SUPERIMPOSE_TS: &[u8] = include_bytes!("fixtures/superimpose.ts");
@@ -121,4 +123,125 @@ fn superimpose_is_private_stream_2() {
             assert_eq!(&m.languages[0].iso639, b"jpn");
         }
     }
+}
+
+/// Decode every caption in the fixture with the options a text renderer would
+/// use, and check them against what NHK actually put on screen.
+fn decode_fixture(options: Options) -> Vec<Caption> {
+    let mut decoder = Decoder::new(CaptionKind::Caption, options);
+    let mut captions = Vec::new();
+    for packet in pes_packets(CAPTION_TS, 0x130) {
+        match decoder.decode(&packet.payload, packet.pts_ms()) {
+            Ok(Some(caption)) => captions.push(caption),
+            Ok(None) => {}
+            Err(e) => panic!("decode failed: {e}"),
+        }
+    }
+    captions
+}
+
+#[test]
+fn decodes_captions_to_japanese_text() {
+    let captions = decode_fixture(Options::default());
+    assert_eq!(captions.len(), 33, "caption count changed");
+
+    let first = &captions[0];
+    assert_eq!(first.text, "国内アーティスト楽曲の多くが➡");
+    assert_eq!(first.language_str(), "jpn");
+    // 960x540 is the plane writing format 8 selects.
+    assert_eq!((first.plane_width, first.plane_height), (960, 540));
+    // Every caption in this stream starts by clearing the previous one.
+    assert!(first.clear_screen);
+    assert_eq!(first.pts_ms, Some(13_427_175));
+
+    // The continuation arrow (➡, U+27A1) is an ARIB additional symbol: it only
+    // decodes if the gaiji table is aligned, and it ends most lines here.
+    let arrows = captions.iter().filter(|c| c.text.ends_with('➡')).count();
+    assert_eq!(arrows, 9, "lines ending with the continuation arrow");
+    // ⁉ (U+2049) is another, from a different row of the same table.
+    assert!(captions.iter().any(|c| c.text.contains('⁉')));
+
+    // Timing: most captions run until the next one, a few carry a duration.
+    assert_eq!(captions[2].duration, Duration::Millis(2300));
+    assert!(captions
+        .iter()
+        .filter(|c| matches!(c.duration, Duration::Indefinite))
+        .count()
+        > 20);
+
+    // Ordering is the PES order, and PTS never goes backwards.
+    let mut last = i64::MIN;
+    for c in &captions {
+        let pts = c.pts_ms.expect("caption has a PTS");
+        assert!(pts >= last);
+        last = pts;
+    }
+}
+
+/// Ruby is furigana: a half-size region riding above the line it annotates.
+/// It must stay out of `text`, or a reading gets spliced into the sentence.
+#[test]
+fn ruby_is_placed_but_not_spoken() {
+    let captions = decode_fixture(Options::default());
+    let with_ruby: Vec<_> = captions
+        .iter()
+        .filter(|c| c.regions.iter().any(|r| r.is_ruby))
+        .collect();
+    assert!(!with_ruby.is_empty(), "fixture has no ruby");
+
+    for caption in with_ruby {
+        for region in caption.regions.iter().filter(|r| r.is_ruby) {
+            let ruby: String = region
+                .chars
+                .iter()
+                .filter_map(|c| c.text())
+                .collect::<Vec<_>>()
+                .join("");
+            assert!(!ruby.is_empty(), "a ruby region with no characters");
+            assert!(
+                !caption.text.contains(&ruby),
+                "ruby {ruby:?} leaked into the text {:?}",
+                caption.text
+            );
+            // Ruby is drawn at half size, which is how it was recognized.
+            let ch = &region.chars[0];
+            assert!(ch.char_horizontal_scale <= 0.5 || ch.char_width == 18);
+        }
+    }
+}
+
+/// Every character lands inside the caption plane, and a region's width is the
+/// sum of the cells in it — the two invariants a renderer relies on.
+#[test]
+fn geometry_stays_inside_the_plane() {
+    for caption in decode_fixture(Options::default()) {
+        for region in &caption.regions {
+            let sum: i32 = region.chars.iter().map(|c| c.section_width()).sum();
+            assert_eq!(region.width, sum, "region width does not match its chars");
+            assert!(region.height > 0);
+            for ch in &region.chars {
+                assert!(ch.x >= 0 && ch.x < caption.plane_width, "x {} off plane", ch.x);
+                assert!(ch.y >= 0 && ch.y < caption.plane_height, "y {} off plane", ch.y);
+                assert!(ch.section_width() > 0 && ch.section_height() > 0);
+            }
+        }
+    }
+}
+
+/// The MSZ substitution is a rendering choice, not a decoding one: the same
+/// bytes give fullwidth punctuation for a text track and halfwidth for a
+/// renderer drawing real half-width cells.
+#[test]
+fn msz_substitution_is_a_rendering_choice() {
+    let fullwidth = decode_fixture(Options::default());
+    let halfwidth = decode_fixture(Options {
+        replace_msz_fullwidth_japanese: true,
+        ..Options::default()
+    });
+
+    let fw = &fullwidth[1].text;
+    let hw = &halfwidth[1].text;
+    assert_eq!(fw, "アニメ関連。");
+    assert_eq!(hw, "アニメ関連｡");
+    assert_ne!(fw, hw);
 }
