@@ -164,40 +164,52 @@ fn write_vtt(pid: Option<u16>) {
     eprintln!("arib-caption: {} cues", cues.len());
 }
 
-/// One JSON object per cue, flushed as each cue closes.
+/// One JSON object per cue, flushed as it is known.
 ///
 /// This is the live form: a segmenter that owns the playlist reads these and
 /// writes the WebVTT segments itself, because only it knows where the segment
 /// boundaries are.
+///
+/// Each caption is printed **twice**: once the moment it appears, with
+/// `"open":true` and a provisional end, and again with `"open":false` when the
+/// next caption (or a clear-screen) says where it really ended. Both carry the
+/// same `start_ms`, which is the key a consumer replaces on. Printing only the
+/// closed form is what makes a live subtitle track late — the end arrives with
+/// the next caption, and Japanese captions are 2 to 8 seconds apart, by which
+/// time the segment the cue belonged in has already been fetched.
 fn cues(pid: Option<u16>) {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut stream = CueStream::new();
 
-    let emit = |out: &mut dyn Write, cue: &Cue| {
-        // Four fields and no dependency: escape what JSON requires and nothing
+    let emit = |out: &mut dyn Write, cue: &Cue, open: bool| {
+        // Five fields and no dependency: escape what JSON requires and nothing
         // more.
         let _ = writeln!(
             out,
-            r#"{{"start_ms":{},"end_ms":{},"top":{},"text":"{}"}}"#,
+            r#"{{"start_ms":{},"end_ms":{},"open":{},"top":{},"text":"{}"}}"#,
             cue.start_ms,
             cue.end_ms,
+            open,
             cue.top,
             json_escape(&cue.text)
         );
         // A consumer is waiting on this line to write a segment; buffering it
-        // until the next caption arrives would put the subtitle a caption late.
+        // would put the subtitle behind the picture.
         let _ = out.flush();
     };
 
     for_each_caption(pid, |caption| {
         if let Some(cue) = stream.push(&caption) {
-            emit(&mut out, &cue);
+            emit(&mut out, &cue, false);
+        }
+        if let Some(cue) = stream.pending() {
+            emit(&mut out, &cue, true);
         }
         true
     });
     if let Some(cue) = stream.flush() {
-        emit(&mut out, &cue);
+        emit(&mut out, &cue, false);
     }
 }
 

@@ -32,6 +32,17 @@ pub struct Cue {
 /// this is it.
 pub const MAX_OPEN_MS: i64 = 30_000;
 
+/// The end given to a caption that is still on screen.
+///
+/// Waiting for the real end is what makes a live subtitle track late: the end
+/// only arrives with the *next* caption, and Japanese captions are 2 to 8
+/// seconds apart. A consumer that must publish now — an HLS segmenter, whose
+/// segment will be fetched within a second or two of being written — needs the
+/// cue at its correct start with an approximate end, not a correct cue that
+/// arrives after the moment has passed. Typical caption is 2-3 s, so this errs
+/// slightly long; the real end replaces it as soon as it is known.
+pub const PROVISIONAL_MS: i64 = 5_000;
+
 /// Turns decoded captions into cues, resolving the open-ended ones.
 #[derive(Debug, Default)]
 pub struct CueStream {
@@ -94,10 +105,27 @@ impl CueStream {
         })
     }
 
-    /// The start time of the caption still waiting for its end, if any. A
-    /// segmenter needs this: no cue overlapping this point can be written yet.
+    /// The start time of the caption still waiting for its end, if any.
     pub fn open_since(&self) -> Option<i64> {
         self.pending.as_ref().map(|p| p.start_ms)
+    }
+
+    /// The caption currently on screen as a publishable cue, its end
+    /// provisional ([`PROVISIONAL_MS`]) unless the broadcast stated one.
+    ///
+    /// This is what a live consumer emits immediately, then supersedes with the
+    /// closed cue. The alternative — waiting for the real end — is a subtitle
+    /// track that runs seconds behind the picture.
+    pub fn pending(&self) -> Option<Cue> {
+        let pending = self.pending.as_ref()?;
+        Some(Cue {
+            start_ms: pending.start_ms,
+            end_ms: pending
+                .end_ms
+                .unwrap_or(pending.start_ms + PROVISIONAL_MS),
+            text: pending.text.clone(),
+            top: pending.top,
+        })
     }
 
     fn close_at(&mut self, at_ms: i64) -> Option<Cue> {
@@ -282,6 +310,32 @@ mod tests {
             .push(&caption(2_000, "つぎ", Duration::Indefinite))
             .unwrap();
         assert_eq!(cue.end_ms, 2_000);
+    }
+
+    /// The caption on screen is publishable before its end is known — the
+    /// point being that a live consumer never has to wait for the next caption.
+    #[test]
+    fn the_pending_caption_is_publishable_with_a_provisional_end() {
+        let mut stream = CueStream::new();
+        assert!(stream.pending().is_none());
+
+        stream.push(&caption(1_000, "いま出ている", Duration::Indefinite));
+        let open = stream.pending().expect("a pending cue");
+        assert_eq!(open.start_ms, 1_000);
+        assert_eq!(open.end_ms, 1_000 + PROVISIONAL_MS);
+        assert_eq!(open.text, "いま出ている");
+
+        // A stated duration is not provisional at all.
+        let mut stream = CueStream::new();
+        stream.push(&caption(1_000, "みじかい", Duration::Millis(2_000)));
+        assert_eq!(stream.pending().unwrap().end_ms, 3_000);
+
+        // Once it closes, the real end supersedes it and nothing is pending.
+        let closed = stream
+            .push(&caption(1_500, "つぎ", Duration::Indefinite))
+            .expect("closed");
+        assert_eq!(closed.end_ms, 1_500);
+        assert_eq!(stream.pending().unwrap().start_ms, 1_500);
     }
 
     #[test]
