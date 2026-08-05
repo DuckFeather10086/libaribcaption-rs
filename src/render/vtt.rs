@@ -1,16 +1,18 @@
 //! WebVTT: the text-and-timing renderer, for a subtitle track a browser can
 //! turn on.
 //!
-//! The hard part is not the format, it is the timing. Most ARIB captions carry
-//! no end time — [`Duration::Indefinite`] — and stay up until the next caption
-//! replaces them, so a cue cannot be written when its caption is decoded. Only
-//! the *next* caption (or a clear-screen, which is how a caption ends when
-//! nothing follows it) says where the previous one stopped. [`CueStream`] holds
-//! that one caption back and closes it when the answer arrives.
+//! The hard part is not the format, it is knowing when a caption ends — which
+//! is [`crate::render::timeline`]'s problem, shared with every other timed
+//! renderer. What is left here is what WebVTT keeps of a caption: the words,
+//! and whether it was at the top of the screen.
 
 use std::fmt::Write as _;
 
-use crate::model::{Caption, Duration};
+use crate::model::Caption;
+use crate::render::timeline::{Timed, Timeline};
+
+#[doc(inline)]
+pub use crate::render::timeline::{MAX_OPEN_MS, PROVISIONAL_MS};
 
 /// A resolved subtitle cue: text with a start and an end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,35 +27,15 @@ pub struct Cue {
     pub top: bool,
 }
 
-/// How long a cue with no end time may stay on screen when nothing follows it.
-///
-/// A live stream can simply stop — the programme ends, the tuner is preempted —
-/// leaving the last caption open forever. Somebody has to choose a number;
-/// this is it.
-pub const MAX_OPEN_MS: i64 = 30_000;
-
-/// The end given to a caption that is still on screen.
-///
-/// Waiting for the real end is what makes a live subtitle track late: the end
-/// only arrives with the *next* caption, and Japanese captions are 2 to 8
-/// seconds apart. A consumer that must publish now — an HLS segmenter, whose
-/// segment will be fetched within a second or two of being written — needs the
-/// cue at its correct start with an approximate end, not a correct cue that
-/// arrives after the moment has passed. Typical caption is 2-3 s, so this errs
-/// slightly long; the real end replaces it as soon as it is known.
-pub const PROVISIONAL_MS: i64 = 5_000;
-
 /// Turns decoded captions into cues, resolving the open-ended ones.
 #[derive(Debug, Default)]
 pub struct CueStream {
-    pending: Option<Pending>,
+    timeline: Timeline<Body>,
 }
 
-#[derive(Debug)]
-struct Pending {
-    start_ms: i64,
-    /// Set only when the caption carried an explicit duration.
-    end_ms: Option<i64>,
+/// What WebVTT keeps of a caption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Body {
     text: String,
     top: bool,
 }
@@ -66,86 +48,41 @@ impl CueStream {
     /// Feed one decoded caption. Returns the cue that this caption *closed*,
     /// if any — which is normally the one before it.
     pub fn push(&mut self, caption: &Caption) -> Option<Cue> {
-        // A caption with no PTS cannot be timed. Superimpose arrives that way
-        // (private_stream_2 has no PTS); it is not a subtitle track.
-        let Some(pts) = caption.pts_ms else {
-            return None;
-        };
-
-        let closed = self.close_at(pts);
-
         let text = visible_text(caption);
-        if text.is_empty() {
-            // Clear-screen, or a caption made only of DRCS with no replacement:
-            // nothing to show, but it did end whatever was showing.
-            return closed;
-        }
-
-        self.pending = Some(Pending {
-            start_ms: pts,
-            end_ms: match caption.duration {
-                Duration::Millis(ms) => Some(pts + ms as i64),
-                Duration::Indefinite => None,
-            },
+        // An empty one is a clear-screen, or a caption made only of DRCS with
+        // no replacement: nothing to show, but it does end whatever was showing.
+        let body = (!text.is_empty()).then(|| Body {
             text,
             top: is_top(caption),
         });
-        closed
+        self.timeline.push(caption, body).map(Cue::from)
     }
 
     /// Close the open cue, if the stream ends.
     pub fn flush(&mut self) -> Option<Cue> {
-        let pending = self.pending.take()?;
-        let end = pending.end_ms.unwrap_or(pending.start_ms + MAX_OPEN_MS);
-        Some(Cue {
-            start_ms: pending.start_ms,
-            end_ms: end,
-            text: pending.text,
-            top: pending.top,
-        })
+        self.timeline.flush().map(Cue::from)
     }
 
     /// The start time of the caption still waiting for its end, if any.
     pub fn open_since(&self) -> Option<i64> {
-        self.pending.as_ref().map(|p| p.start_ms)
+        self.timeline.open_since()
     }
 
     /// The caption currently on screen as a publishable cue, its end
     /// provisional ([`PROVISIONAL_MS`]) unless the broadcast stated one.
-    ///
-    /// This is what a live consumer emits immediately, then supersedes with the
-    /// closed cue. The alternative — waiting for the real end — is a subtitle
-    /// track that runs seconds behind the picture.
     pub fn pending(&self) -> Option<Cue> {
-        let pending = self.pending.as_ref()?;
-        Some(Cue {
-            start_ms: pending.start_ms,
-            end_ms: pending
-                .end_ms
-                .unwrap_or(pending.start_ms + PROVISIONAL_MS),
-            text: pending.text.clone(),
-            top: pending.top,
-        })
+        self.timeline.pending().map(Cue::from)
     }
+}
 
-    fn close_at(&mut self, at_ms: i64) -> Option<Cue> {
-        let pending = self.pending.take()?;
-        // An explicit duration wins, but never past the caption that replaced
-        // it: a broadcast that says "3 s" and then sends a new line after 1 s
-        // means the new line.
-        let end = match pending.end_ms {
-            Some(explicit) => explicit.min(at_ms),
-            None => at_ms,
-        };
-        // Guard against a PTS that did not advance: a zero-length cue is
-        // invisible and some players reject it.
-        let end = end.max(pending.start_ms + 1);
-        Some(Cue {
-            start_ms: pending.start_ms,
-            end_ms: end,
-            text: pending.text,
-            top: pending.top,
-        })
+impl From<Timed<Body>> for Cue {
+    fn from(timed: Timed<Body>) -> Self {
+        Cue {
+            start_ms: timed.start_ms,
+            end_ms: timed.end_ms,
+            text: timed.value.text,
+            top: timed.value.top,
+        }
     }
 }
 
@@ -205,7 +142,12 @@ impl Cue {
     /// The cue as it appears in a WebVTT file.
     pub fn to_block(&self) -> String {
         let mut out = String::new();
-        let _ = write!(out, "{} --> {}", timestamp(self.start_ms), timestamp(self.end_ms));
+        let _ = write!(
+            out,
+            "{} --> {}",
+            timestamp(self.start_ms),
+            timestamp(self.end_ms)
+        );
         if self.top {
             // Two lines down from the top, which clears the channel logos that
             // sit in the corner.
@@ -351,7 +293,9 @@ mod tests {
     fn the_continuation_arrow_is_dropped() {
         let mut stream = CueStream::new();
         stream.push(&caption(0, "つづく➡", Duration::Indefinite));
-        let cue = stream.push(&caption(1_000, "つぎ", Duration::Indefinite)).unwrap();
+        let cue = stream
+            .push(&caption(1_000, "つぎ", Duration::Indefinite))
+            .unwrap();
         assert_eq!(cue.text, "つづく");
     }
 
@@ -361,7 +305,9 @@ mod tests {
         top.regions[0].y = 40;
         let mut stream = CueStream::new();
         stream.push(&top);
-        let cue = stream.push(&caption(1_000, "した", Duration::Indefinite)).unwrap();
+        let cue = stream
+            .push(&caption(1_000, "した", Duration::Indefinite))
+            .unwrap();
         assert!(cue.top);
         assert!(cue.to_block().contains("line:1"), "{}", cue.to_block());
     }

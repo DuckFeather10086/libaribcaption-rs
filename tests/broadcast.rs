@@ -8,6 +8,8 @@
 
 use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind, Tmd};
+use arib_caption::render::ass;
+use arib_caption::render::timeline::Timeline;
 use arib_caption::ts::{PacketSplitter, PesAssembler, ServiceScanner, TS_PACKET_SIZE};
 use arib_caption::{Decoder, Options};
 
@@ -93,10 +95,8 @@ fn every_caption_pes_parses() {
                 assert_eq!(s.language_id, 1);
                 let units: Vec<_> = s.units().map(|u| u.expect("unit parses")).collect();
                 assert!(!units.is_empty(), "a statement carries at least one unit");
-                assert!(units
-                    .iter()
-                    .all(|u| u.kind == DataUnitKind::StatementBody
-                        || matches!(u.kind, DataUnitKind::Drcs1 | DataUnitKind::Drcs2)));
+                assert!(units.iter().all(|u| u.kind == DataUnitKind::StatementBody
+                    || matches!(u.kind, DataUnitKind::Drcs1 | DataUnitKind::Drcs2)));
             }
         }
     }
@@ -163,11 +163,13 @@ fn decodes_captions_to_japanese_text() {
 
     // Timing: most captions run until the next one, a few carry a duration.
     assert_eq!(captions[2].duration, Duration::Millis(2300));
-    assert!(captions
-        .iter()
-        .filter(|c| matches!(c.duration, Duration::Indefinite))
-        .count()
-        > 20);
+    assert!(
+        captions
+            .iter()
+            .filter(|c| matches!(c.duration, Duration::Indefinite))
+            .count()
+            > 20
+    );
 
     // Ordering is the PES order, and PTS never goes backwards.
     let mut last = i64::MIN;
@@ -220,8 +222,16 @@ fn geometry_stays_inside_the_plane() {
             assert_eq!(region.width, sum, "region width does not match its chars");
             assert!(region.height > 0);
             for ch in &region.chars {
-                assert!(ch.x >= 0 && ch.x < caption.plane_width, "x {} off plane", ch.x);
-                assert!(ch.y >= 0 && ch.y < caption.plane_height, "y {} off plane", ch.y);
+                assert!(
+                    ch.x >= 0 && ch.x < caption.plane_width,
+                    "x {} off plane",
+                    ch.x
+                );
+                assert!(
+                    ch.y >= 0 && ch.y < caption.plane_height,
+                    "y {} off plane",
+                    ch.y
+                );
                 assert!(ch.section_width() > 0 && ch.section_height() > 0);
             }
         }
@@ -244,4 +254,67 @@ fn msz_substitution_is_a_rendering_choice() {
     assert_eq!(fw, "アニメ関連。");
     assert_eq!(hw, "アニメ関連｡");
     assert_ne!(fw, hw);
+}
+
+/// The ASS renderer against the same bytes: a script libass can draw, whose
+/// coordinates are the ones NHK sent.
+///
+/// The interesting property is not the format but the layout. ARIB positions
+/// every cell, so a region's characters must abut exactly — and where a region
+/// mixes half-width and full-width cells, the two runs it splits into have to
+/// meet where the first one ends. A run whose `\fsp` were wrong would land the
+/// second one on top of the first, or leave a hole; nothing in the file would
+/// look wrong, and it would only show up on screen.
+#[test]
+fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
+    // The option a text track wants and an ASS script does not: half-width
+    // cells are drawn as squeezed fullwidth glyphs, not halfwidth characters.
+    let captions = decode_fixture(Options {
+        replace_msz_fullwidth_ascii: false,
+        ..Options::default()
+    });
+    let mut line: Timeline<Caption> = Timeline::new();
+    let mut events = Vec::new();
+    for caption in &captions {
+        let shown = (!caption.is_empty()).then(|| caption.clone());
+        if let Some(event) = line.push(caption, shown) {
+            events.push(event);
+        }
+    }
+    if let Some(event) = line.flush() {
+        events.push(event);
+    }
+    assert!(events.len() > 20, "{} events", events.len());
+
+    let script = ass::to_file(&events, &ass::Options::default());
+    assert!(script.contains("PlayResX: 960"));
+    assert!(script.contains("PlayResY: 540"));
+    assert!(script.contains(ass::DEFAULT_FONT));
+    assert!(script.contains("国内アーティスト楽曲の多くが"));
+    // Half-width is the norm in a Japanese caption, so the squeeze had better
+    // be there.
+    assert!(script.contains("\\fscx50"), "no half-width cells rendered");
+
+    // Walk the model the same way the renderer does and check the pen: every
+    // cell starts where the one before it ended.
+    for caption in &captions {
+        for region in &caption.regions {
+            let mut pen = region.x;
+            for ch in &region.chars {
+                assert_eq!(ch.x, pen, "cell out of step in region at {}", region.y);
+                pen += ch.section_width();
+            }
+            assert_eq!(pen, region.x + region.width);
+        }
+    }
+
+    // And the events are in order, none of them of zero length.
+    let mut last_end: Option<i64> = None;
+    for event in &events {
+        if let Some(last_end) = last_end {
+            assert!(event.start_ms >= last_end, "events overlap");
+        }
+        assert!(event.end_ms > event.start_ms);
+        last_end = Some(event.end_ms);
+    }
 }

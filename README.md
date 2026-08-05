@@ -38,13 +38,20 @@ Implemented:
   conversion to Unicode including the ARIB additional symbols and their PUA
   aliases.
 - `model` — what all of the above produces.
+- `render::timeline` — when a caption ends, which most of them do not say.
+  Shared by every timed renderer, because two copies of it would drift.
+- `render::vtt` — text and timing, as a file or as one HLS segment.
+- `render::ass` — position, colour, cell size and ruby as well: `PlayRes` is
+  the caption plane, so the model's coordinates are written out unchanged.
 
 Not yet:
 
-- `render::{vtt,ass,bitmap}`.
+- `render::bitmap` — every pixel, for DRCS glyphs no font has. ASS can draw
+  those as vector outlines and does not yet.
 - DRCS glyph → Unicode replacement (a table keyed by the glyph's MD5). Until
   then a DRCS character reads as 〓 in text and keeps its bitmap for a pixel
   renderer.
+- Enclosures (ARIB's ruled boxes around a cell) are in the model and not drawn.
 
 ## Using it
 
@@ -55,9 +62,24 @@ arib-caption pids < recording.ts
 # the captions themselves
 arib-caption text < recording.ts
 
+# a sidecar for a recording: words only, or words where they were sent
+arib-caption vtt < recording.ts > recording.vtt
+arib-caption ass < recording.ts > recording.ass
+
 # and the structure underneath, for when text comes out empty
 arib-caption dump --pid 0x130 --limit 20 < recording.ts
 ```
+
+A sidecar's times have to be the player's, and a caption's PTS is not: it is
+hours into the broadcast day. `--anchor` decides what zero means — by default
+the earliest audio/video PTS in the file, which is how a demuxer decides it
+too. `--anchor raw` keeps broadcast PTS, which is what the live `cues` form
+needs, since there `X-TIMESTAMP-MAP` does the reconciling instead.
+
+`ass` wants a rounded gothic, as ARIB specifies and a television draws. The
+default is `Rounded Mplus 1c` — note the name: Google Fonts lists that family
+as *M PLUS Rounded 1c*, but the installed `.ttf` says `Rounded Mplus 1c`, and
+fontconfig matches the latter. `--font` overrides it.
 
 ```text
 $ arib-caption text < recording.ts

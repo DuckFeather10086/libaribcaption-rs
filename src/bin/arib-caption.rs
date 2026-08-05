@@ -2,15 +2,19 @@
 //!
 //! Usage:
 //!   arib-caption text  [--pid 0x130] [--limit N] < stream.ts
-//!   arib-caption vtt   [--pid 0x130]             < stream.ts > subs.vtt
+//!   arib-caption vtt   [--pid 0x130] [--anchor A] < stream.ts > subs.vtt
+//!   arib-caption ass   [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass
 //!   arib-caption cues  [--pid 0x130]             < stream.ts
 //!   arib-caption dump  [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption pids                            < stream.ts
 //!
-//! `text` is for reading, `vtt` writes a subtitle file for a recording, `cues`
-//! streams one JSON object per cue for a program that is segmenting a live
-//! stream, and `dump` shows the data groups underneath — which is what to look
-//! at when the text comes out empty.
+//! `text` is for reading, `vtt` and `ass` write a subtitle file to sit beside a
+//! recording, `cues` streams one JSON object per cue for a program that is
+//! segmenting a live stream, and `dump` shows the data groups underneath —
+//! which is what to look at when the text comes out empty.
+//!
+//! `vtt` keeps the words; `ass` keeps where they were, what colour, and how
+//! wide the cells were, which is what a player with libass can draw back.
 //!
 //! With no `--pid` the caption PID comes from the PMT: it differs per service,
 //! and the superimpose stream looks identical apart from its component tag.
@@ -19,8 +23,10 @@ use std::io::{self, Read, Write};
 
 use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind};
+use arib_caption::render::ass;
+use arib_caption::render::timeline::{self, Timed, Timeline};
 use arib_caption::render::vtt::{self, Cue, CueStream};
-use arib_caption::ts::{PacketSplitter, PesAssembler, PesPacket, ServiceScanner};
+use arib_caption::ts::{self, PacketSplitter, PesAssembler, PesPacket, ServiceScanner};
 use arib_caption::{Decoder, Options};
 
 fn main() {
@@ -28,6 +34,8 @@ fn main() {
     let command = args.first().map(String::as_str).unwrap_or("text");
     let mut pid: Option<u16> = None;
     let mut limit: Option<usize> = None;
+    let mut anchor = Anchor::Auto;
+    let mut font = ass::DEFAULT_FONT.to_string();
 
     let mut i = 1;
     while i < args.len() {
@@ -46,6 +54,20 @@ fn main() {
                 limit = Some(v);
                 i += 2;
             }
+            "--anchor" => {
+                let Some(v) = args.get(i + 1).and_then(|v| Anchor::parse(v)) else {
+                    fail("--anchor wants auto, caption, raw, or a number of milliseconds");
+                };
+                anchor = v;
+                i += 2;
+            }
+            "--font" => {
+                let Some(v) = args.get(i + 1) else {
+                    fail("--font wants a family name");
+                };
+                font = v.clone();
+                i += 2;
+            }
             "-h" | "--help" => {
                 usage();
                 return;
@@ -56,7 +78,8 @@ fn main() {
 
     match command {
         "text" => text(pid, limit),
-        "vtt" => write_vtt(pid),
+        "vtt" => write_vtt(pid, anchor),
+        "ass" => write_ass(pid, anchor, font),
         "cues" => cues(pid),
         "dump" => dump(pid, limit),
         "pids" => pids(),
@@ -67,10 +90,57 @@ fn main() {
 
 fn usage() {
     println!("arib-caption text [--pid 0x130] [--limit N] < stream.ts");
-    println!("arib-caption vtt  [--pid 0x130] < stream.ts > subs.vtt");
+    println!("arib-caption vtt  [--pid 0x130] [--anchor A] < stream.ts > subs.vtt");
+    println!("arib-caption ass  [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass");
     println!("arib-caption cues [--pid 0x130] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption pids < stream.ts");
+    println!();
+    println!("--anchor decides what time zero is in a sidecar:");
+    println!("  auto     the earliest audio/video PTS in the file (default) — what a player uses");
+    println!("  caption  the first caption's own PTS");
+    println!("  raw      none; times stay broadcast PTS, as the live `cues` form needs");
+    println!("  <ms>     that many milliseconds of PTS");
+}
+
+/// What a sidecar's time zero is measured from.
+///
+/// Caption times are broadcast PTS — hours into the day. A live HLS rendition
+/// hands those to the player as they are and lets `X-TIMESTAMP-MAP` reconcile
+/// them, but a file sitting beside a recording has no such mechanism: its zero
+/// has to be the player's zero, which for a transport stream is the earliest
+/// PTS the file holds.
+#[derive(Clone, Copy, Debug)]
+enum Anchor {
+    Auto,
+    Caption,
+    Raw,
+    Fixed(i64),
+}
+
+impl Anchor {
+    fn parse(s: &str) -> Option<Anchor> {
+        match s {
+            "auto" => Some(Anchor::Auto),
+            "caption" => Some(Anchor::Caption),
+            "raw" | "none" => Some(Anchor::Raw),
+            other => other.parse().ok().map(Anchor::Fixed),
+        }
+    }
+
+    /// The milliseconds to subtract, given what the pass found.
+    fn resolve(self, media_pts: Option<i64>, first_caption: Option<i64>) -> i64 {
+        match self {
+            // Falling back to the first caption is for a stream with no media
+            // in it — a caption-PID tap, or a test fixture. It is worse than
+            // the real start (a recording can run for minutes before anyone
+            // speaks) but it is not hours out, which raw PTS would be.
+            Anchor::Auto => media_pts.or(first_caption).unwrap_or(0),
+            Anchor::Caption => first_caption.unwrap_or(0),
+            Anchor::Raw => 0,
+            Anchor::Fixed(ms) => ms,
+        }
+    }
 }
 
 fn fail(msg: &str) -> ! {
@@ -96,7 +166,7 @@ fn text(pid: Option<u16>, limit: Option<usize>) {
     let mut out = stdout.lock();
     let mut shown = 0usize;
 
-    let stats = for_each_caption(pid, |caption| {
+    let stats = for_each_caption(pid, Options::default(), |caption| {
         let pts = caption
             .pts_ms
             .map(vtt::timestamp)
@@ -146,10 +216,12 @@ fn text(pid: Option<u16>, limit: Option<usize>) {
 }
 
 /// A WebVTT file for the whole stream — the sidecar form, for a recording.
-fn write_vtt(pid: Option<u16>) {
+fn write_vtt(pid: Option<u16>, anchor: Anchor) {
     let mut stream = CueStream::new();
     let mut cues: Vec<Cue> = Vec::new();
-    for_each_caption(pid, |caption| {
+    let mut first_caption = None;
+    let stats = for_each_caption(pid, Options::default(), |caption| {
+        first_caption = first_caption.or(caption.pts_ms);
         if let Some(cue) = stream.push(&caption) {
             cues.push(cue);
         }
@@ -158,10 +230,63 @@ fn write_vtt(pid: Option<u16>) {
     if let Some(cue) = stream.flush() {
         cues.push(cue);
     }
+
+    let base = anchor.resolve(stats.start_pts, first_caption);
+    for cue in &mut cues {
+        cue.start_ms = timeline::rebase(cue.start_ms, base);
+        cue.end_ms = timeline::rebase(cue.end_ms, base);
+    }
+
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let _ = out.write_all(vtt::to_file(&cues).as_bytes());
-    eprintln!("arib-caption: {} cues", cues.len());
+    eprintln!(
+        "arib-caption: {} cues, time zero at PTS {base} ms",
+        cues.len()
+    );
+}
+
+/// An ASS script for the whole stream: the words where they were sent, in the
+/// colours they were sent in.
+fn write_ass(pid: Option<u16>, anchor: Anchor, font: String) {
+    // Half-width text has to stay fullwidth here and be squeezed by \fscx: a
+    // halfwidth glyph advances half an em where the cell expects a full one,
+    // and the line walks off the grid the broadcast laid it out on.
+    let options = Options {
+        replace_msz_fullwidth_ascii: false,
+        ..Options::default()
+    };
+
+    let mut line: Timeline<Caption> = Timeline::new();
+    let mut events: Vec<Timed<Caption>> = Vec::new();
+    let mut first_caption = None;
+    let stats = for_each_caption(pid, options, |caption| {
+        first_caption = first_caption.or(caption.pts_ms);
+        // A caption with no regions is a clear-screen: it shows nothing, but it
+        // is what ends the caption before it.
+        let shown = (!caption.is_empty()).then(|| caption.clone());
+        if let Some(event) = line.push(&caption, shown) {
+            events.push(event);
+        }
+        true
+    });
+    if let Some(event) = line.flush() {
+        events.push(event);
+    }
+
+    let base = anchor.resolve(stats.start_pts, first_caption);
+    for event in &mut events {
+        event.start_ms = timeline::rebase(event.start_ms, base);
+        event.end_ms = timeline::rebase(event.end_ms, base);
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(ass::to_file(&events, &ass::Options { font }).as_bytes());
+    eprintln!(
+        "arib-caption: {} captions, time zero at PTS {base} ms",
+        events.len()
+    );
 }
 
 /// One JSON object per cue, flushed as it is known.
@@ -199,7 +324,7 @@ fn cues(pid: Option<u16>) {
         let _ = out.flush();
     };
 
-    for_each_caption(pid, |caption| {
+    for_each_caption(pid, Options::default(), |caption| {
         if let Some(cue) = stream.push(&caption) {
             emit(&mut out, &cue, false);
         }
@@ -359,13 +484,20 @@ fn units(iter: pes::DataUnits<'_>) -> String {
 #[derive(Default)]
 struct Stats {
     errors: usize,
+    /// The earliest audio/video PTS in the head of the stream — a player's
+    /// zero. `None` for a stream carrying nothing but captions.
+    start_pts: Option<i64>,
 }
 
 /// Decode captions from stdin, handing each to `f` until it returns false.
-fn for_each_caption(pid: Option<u16>, mut f: impl FnMut(Caption) -> bool) -> Stats {
-    let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+fn for_each_caption(
+    pid: Option<u16>,
+    options: Options,
+    mut f: impl FnMut(Caption) -> bool,
+) -> Stats {
+    let mut decoder = Decoder::new(CaptionKind::Caption, options);
     let mut stats = Stats::default();
-    for_each_pes(pid, |packet| {
+    stats.start_pts = for_each_pes(pid, |packet| {
         match decoder.decode(&packet.payload, packet.pts_ms()) {
             Ok(Some(caption)) => f(caption),
             Ok(None) => true,
@@ -379,14 +511,30 @@ fn for_each_caption(pid: Option<u16>, mut f: impl FnMut(Caption) -> bool) -> Sta
     stats
 }
 
+/// How far into the stream to keep looking for the media streams' first PTS.
+///
+/// The answer is in the first packets by construction — a demuxer decides the
+/// same way — and scanning the whole file for it would mean holding the head's
+/// answer against timestamps from an hour later.
+const START_PTS_PACKETS: usize = 20_000;
+
 /// Reassemble the caption PID's PES packets from stdin, finding the PID in the
-/// PMT if one was not given.
-fn for_each_pes(pid: Option<u16>, mut f: impl FnMut(&PesPacket) -> bool) {
+/// PMT if one was not given. Returns the earliest audio/video PTS seen in the
+/// head of the stream, which is the zero a sidecar's times are measured from.
+fn for_each_pes(pid: Option<u16>, mut f: impl FnMut(&PesPacket) -> bool) -> Option<i64> {
     let mut scanner = ServiceScanner::new();
     let mut assembler = pid.map(PesAssembler::new);
     let mut found_any = assembler.is_some();
+    let mut start_pts: Option<i64> = None;
+    let mut scanned = 0usize;
 
     for_each_packet(|packet| {
+        if scanned < START_PTS_PACKETS {
+            scanned += 1;
+            if let Some(pts) = ts::pes_pts_ms(packet) {
+                start_pts = Some(start_pts.map_or(pts, |seen: i64| seen.min(pts)));
+            }
+        }
         if assembler.is_none() {
             scanner.push(packet);
             if let Some(found) = scanner.caption_pid() {
@@ -413,6 +561,7 @@ fn for_each_pes(pid: Option<u16>, mut f: impl FnMut(&PesPacket) -> bool) {
         eprintln!("arib-caption: no caption stream found (try --pid)");
         std::process::exit(1);
     }
+    start_pts
 }
 
 /// Feed every TS packet on stdin to `f`, stopping early if it returns false.

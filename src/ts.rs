@@ -207,6 +207,34 @@ impl PesAssembler {
     }
 }
 
+/// The presentation timestamp of a packet that starts an audio or video PES,
+/// in milliseconds — nothing, for any other packet.
+///
+/// This is how a sidecar renderer finds the zero a player will use. Caption
+/// times are broadcast PTS, hours into the day; a player's timeline for a
+/// transport stream starts at the earliest PTS the file contains, which is
+/// what the *media* streams carry. Taking the minimum over the head of the
+/// file is exactly how a demuxer decides it, so an `.ass` or `.vtt` timed
+/// against it lines up with the picture.
+///
+/// Only stream ids 0xC0–0xEF are considered: audio and video. Private streams
+/// (captions among them) are deliberately excluded — the first caption can be
+/// minutes into a recording, which would put the whole sidecar that far out.
+pub fn pes_pts_ms(packet: &[u8]) -> Option<i64> {
+    let (_, payload, pusi) = payload_of(packet)?;
+    if !pusi || payload.len() < 14 || payload[0..3] != [0x00, 0x00, 0x01] {
+        return None;
+    }
+    if !(0xc0..=0xef).contains(&payload[3]) {
+        return None;
+    }
+    // PTS_DTS_flags, then the fixed position the PTS occupies when set.
+    if payload[7] & 0x80 == 0 || (payload[8] as usize) < 5 {
+        return None;
+    }
+    parse_pts(&payload[9..14]).map(|pts| (pts / 90) as i64)
+}
+
 /// 33-bit PTS split across 5 bytes with marker bits between the pieces.
 fn parse_pts(b: &[u8]) -> Option<u64> {
     if b.len() < 5 {
@@ -296,12 +324,18 @@ impl ServiceScanner {
 
     /// The caption (not superimpose) PID, if one has been seen.
     pub fn caption_pid(&self) -> Option<u16> {
-        self.found.iter().find(|s| !s.is_superimpose()).map(|s| s.pid)
+        self.found
+            .iter()
+            .find(|s| !s.is_superimpose())
+            .map(|s| s.pid)
     }
 
     /// The superimpose PID, if one has been seen.
     pub fn superimpose_pid(&self) -> Option<u16> {
-        self.found.iter().find(|s| s.is_superimpose()).map(|s| s.pid)
+        self.found
+            .iter()
+            .find(|s| s.is_superimpose())
+            .map(|s| s.pid)
     }
 
     fn parse_pat(&mut self, section: &[u8]) {
