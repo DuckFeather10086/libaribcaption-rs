@@ -16,6 +16,7 @@ use arib_caption::{Decoder, Options};
 const CAPTION_TS: &[u8] = include_bytes!("fixtures/caption.ts");
 const SUPERIMPOSE_TS: &[u8] = include_bytes!("fixtures/superimpose.ts");
 const PSI_TS: &[u8] = include_bytes!("fixtures/psi.ts");
+const DRCS_TS: &[u8] = include_bytes!("fixtures/drcs.ts");
 
 fn packets(bytes: &[u8]) -> Vec<[u8; TS_PACKET_SIZE]> {
     let mut splitter = PacketSplitter::new();
@@ -317,4 +318,69 @@ fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
         assert!(event.end_ms > event.start_ms);
         last_end = Some(event.end_ms);
     }
+}
+
+/// A DRCS glyph off the air: 逢, which this broadcast defined as a bitmap
+/// rather than send as a character, and which reads as 〓 in every text form.
+///
+/// Two things are being checked. That the bitmap is unpacked the way it was
+/// transmitted — 2 bits per pixel, MSB first, no row padding — which nothing
+/// else in the crate would notice getting wrong, because a wrong bit order is
+/// still a plausible-looking `Vec<u8>`. And that the ASS renderer draws it
+/// instead of substituting it.
+#[test]
+fn draws_a_drcs_glyph_that_no_font_has() {
+    let mut decoder = Decoder::new(
+        CaptionKind::Caption,
+        Options {
+            replace_msz_fullwidth_ascii: false,
+            ..Options::default()
+        },
+    );
+    let mut captions = Vec::new();
+    for packet in pes_packets(DRCS_TS, 0x130) {
+        if let Ok(Some(caption)) = decoder.decode(&packet.payload, packet.pts_ms()) {
+            captions.push(caption);
+        }
+    }
+    assert_eq!(captions.len(), 1);
+    let caption = &captions[0];
+    assert_eq!(caption.text, "〓引で屋敷の外に出ていたからね。");
+    assert_eq!(caption.drcs.len(), 1);
+
+    let glyph = caption.drcs.values().next().unwrap();
+    assert_eq!((glyph.width, glyph.height), (36, 36));
+    assert_eq!((glyph.depth, glyph.depth_bits), (4, 2));
+    // The key a replacement table would be written against. It is over the
+    // bytes as transmitted, so it must not move when the unpacking changes.
+    assert_eq!(glyph.md5, "08ec83c4deb42158db4ed82c203a284e");
+
+    // 逢 has an empty first column and ink in the second — the case that says
+    // the bits are being read in the right order and from the right end. Every
+    // row is sent twice, which is why the glyph is 36 tall and 18 rows of
+    // detail; the renderer's rectangle merge is what that pays for.
+    assert_eq!(glyph.level(0, 0), 0);
+    assert_eq!(glyph.level(4, 0), 3, "the top-left stroke of the 辶");
+    assert_eq!(glyph.level(4, 1), 3, "the row below repeats it");
+    assert!(
+        (0..36).all(|x| glyph.level(x, 0) == glyph.level(x, 1)),
+        "rows are sent in pairs"
+    );
+    // Only the two extreme levels are used: a stencil sent at 2 bits.
+    assert!((0..36).all(|y| (0..36).all(|x| matches!(glyph.level(x, y), 0 | 3))));
+
+    let mut line: Timeline<Caption> = Timeline::new();
+    let event = {
+        line.push(caption, Some(caption.clone()));
+        line.flush().expect("one event")
+    };
+    let script = ass::to_file(&[event], &ass::Options::default());
+    assert!(
+        !script.contains('〓'),
+        "the glyph was substituted, not drawn"
+    );
+    // Drawn into a 36-wide cell from a 36-wide bitmap, so 1:1.
+    assert!(script.contains("\\fscx100\\fscy100"), "{script}");
+    // And the words around it are still words.
+    assert!(script.contains("引で屋敷の外に出ていたからね"), "{script}");
 }

@@ -43,14 +43,17 @@ Implemented:
 - `render::vtt` — text and timing, as a file or as one HLS segment.
 - `render::ass` — position, colour, cell size and ruby as well: `PlayRes` is
   the caption plane, so the model's coordinates are written out unchanged.
+  DRCS glyphs are drawn as vector outlines, one rectangle per run of set
+  pixels, so a character no font has still appears.
 
 Not yet:
 
-- `render::bitmap` — every pixel, for DRCS glyphs no font has. ASS can draw
-  those as vector outlines and does not yet.
-- DRCS glyph → Unicode replacement (a table keyed by the glyph's MD5). Until
-  then a DRCS character reads as 〓 in text and keeps its bitmap for a pixel
-  renderer.
+- `render::bitmap` — every pixel, for a rendition that needs no player support
+  at all. ASS now covers what it was mainly wanted for.
+- DRCS glyph → Unicode replacement (a table keyed by the glyph's MD5). It still
+  matters for the *text* forms, where a DRCS character reads as 〓;
+  `arib-caption drcs` prints each glyph so a table can be built from what a
+  stream actually sends.
 - Enclosures (ARIB's ruled boxes around a cell) are in the model and not drawn.
 
 ## Using it
@@ -65,6 +68,9 @@ arib-caption text < recording.ts
 # a sidecar for a recording: words only, or words where they were sent
 arib-caption vtt < recording.ts > recording.vtt
 arib-caption ass < recording.ts > recording.ass
+
+# the glyphs this stream defined for itself, drawn
+arib-caption drcs < recording.ts
 
 # and the structure underneath, for when text comes out empty
 arib-caption dump --pid 0x130 --limit 20 < recording.ts
@@ -103,10 +109,17 @@ the next caption replaces them.
 cargo test
 ```
 
-`tests/broadcast.rs` runs against slices of a real NHK 総合 recording
+`tests/broadcast.rs` runs against slices of real NHK 総合 recordings
 (`tests/fixtures/`), which is where the assumptions get checked: an ISDB PMT
 does not fit in one TS packet, and superimpose arrives as private_stream_2
 with no PTS. Both were found that way, not by reading the standard.
+
+`fixtures/drcs.ts` is five packets carrying one caption whose first character
+is a DRCS glyph — 逢, which the broadcast sent as a 36×36 bitmap rather than as
+a character. Real DRCS is rare in full-seg captions and it is the only sample
+in hours of recordings, which is exactly why it is kept: a bitmap unpacked with
+the wrong bit order is still a plausible `Vec<u8>`, and nothing but a glyph you
+can recognize will tell you.
 
 ## Where it's used
 

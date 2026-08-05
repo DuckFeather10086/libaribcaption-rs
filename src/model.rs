@@ -124,12 +124,42 @@ pub struct Drcs {
     /// distinct levels; `depth_bits` is how many bits each pixel occupies).
     pub depth: u32,
     pub depth_bits: u32,
-    /// One byte per pixel, row-major, values 0..(1 << depth_bits).
+    /// The bitmap exactly as transmitted: `depth_bits` per pixel, packed
+    /// most-significant-bit first, row-major, with no padding between rows.
+    ///
+    /// Kept packed rather than expanded because [`Drcs::md5`] is taken over
+    /// these bytes, and that hash is the key a replacement table is written
+    /// against. Use [`Drcs::level`] to read a pixel.
     pub pixels: Vec<u8>,
     /// Lowercase hex MD5 of `pixels` — the key the replacement table uses.
     pub md5: String,
     /// The Unicode character this glyph is known to stand for, if known.
     pub alternative: Option<char>,
+}
+
+impl Drcs {
+    /// The level of one pixel, 0 (background) to `depth - 1` (full ink).
+    ///
+    /// Most Japanese DRCS is two-level, where this is 0 or 1 and the glyph is a
+    /// stencil. Deeper glyphs use the extra levels as coverage, which a
+    /// renderer can draw as partial alpha.
+    pub fn level(&self, x: u32, y: u32) -> u8 {
+        if x >= self.width || y >= self.height || self.depth_bits == 0 {
+            return 0;
+        }
+        let bit = (y * self.width + x) * self.depth_bits;
+        let mut value = 0u32;
+        for i in 0..self.depth_bits {
+            let at = bit + i;
+            let byte = match self.pixels.get((at / 8) as usize) {
+                Some(&b) => b,
+                None => return 0,
+            };
+            let set = (byte >> (7 - (at % 8))) & 1;
+            value = (value << 1) | set as u32;
+        }
+        value as u8
+    }
 }
 
 /// What a [`CaptionChar`] carries.

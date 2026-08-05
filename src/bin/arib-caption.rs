@@ -82,6 +82,7 @@ fn main() {
         "ass" => write_ass(pid, anchor, font),
         "cues" => cues(pid),
         "dump" => dump(pid, limit),
+        "drcs" => drcs(pid),
         "pids" => pids(),
         "-h" | "--help" => usage(),
         other => fail(&format!("unknown command {other}")),
@@ -94,6 +95,7 @@ fn usage() {
     println!("arib-caption ass  [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass");
     println!("arib-caption cues [--pid 0x130] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
+    println!("arib-caption drcs [--pid 0x130] < stream.ts");
     println!("arib-caption pids < stream.ts");
     println!();
     println!("--anchor decides what time zero is in a sidecar:");
@@ -354,6 +356,61 @@ fn json_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Every distinct DRCS glyph in the stream, drawn.
+///
+/// A DRCS glyph is a bitmap the broadcast defined on the fly for a character
+/// that is in no code set, and there is nothing to read it as until its MD5 is
+/// in a replacement table. This is how one gets there: see the glyph, decide
+/// what character it is, write the pair down. It is also the check that the
+/// bitmap is being unpacked correctly at all — a wrong bit order is noise, and
+/// noise is obvious here and invisible everywhere else.
+fn drcs(pid: Option<u16>) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut seen: Vec<String> = Vec::new();
+
+    for_each_caption(pid, Options::default(), |caption| {
+        for glyph in caption.drcs.values() {
+            if seen.contains(&glyph.md5) {
+                continue;
+            }
+            seen.push(glyph.md5.clone());
+            let _ = writeln!(
+                out,
+                "md5={} {}x{} depth={} ({} bpp){}",
+                glyph.md5,
+                glyph.width,
+                glyph.height,
+                glyph.depth,
+                glyph.depth_bits,
+                match glyph.alternative {
+                    Some(c) => format!(" → {c}"),
+                    None => String::new(),
+                }
+            );
+            for y in 0..glyph.height {
+                let row: String = (0..glyph.width)
+                    .map(|x| match glyph.level(x, y) {
+                        0 => ' ',
+                        // Two-level glyphs are the common case and want one
+                        // ink character; deeper ones show their coverage.
+                        l if l + 1 == glyph.depth as u8 => '#',
+                        _ => '+',
+                    })
+                    .collect();
+                let _ = writeln!(out, "  |{row}|");
+            }
+        }
+        true
+    });
+
+    if seen.is_empty() {
+        eprintln!("arib-caption: no DRCS glyphs in this stream");
+    } else {
+        eprintln!("arib-caption: {} distinct glyphs", seen.len());
+    }
 }
 
 /// The caption and superimpose PIDs the PMT declares.

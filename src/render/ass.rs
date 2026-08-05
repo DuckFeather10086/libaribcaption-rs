@@ -23,10 +23,18 @@
 //! Vertical placement is `\an4` — middle-left — against the centre of the cell,
 //! rather than `\an7` against its top. Both are the same for a font whose line
 //! box is exactly one em; only `\an4` stays right for a font where it is not.
+//!
+//! DRCS glyphs are drawn rather than substituted. A DRCS character is a bitmap
+//! the broadcast defined on the fly for something no code set has, and ASS can
+//! draw a bitmap: one `\p1` rectangle per run of set pixels, scaled into the
+//! cell. So a caption using them is *right* here without any of the machinery
+//! a text renderer would need — no replacement table, no font that has the
+//! character — where WebVTT can only show 〓.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::model::{Caption, CaptionChar, CaptionRegion, Rgba};
+use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba};
 use crate::render::timeline::Timed;
 
 /// The font a script names when nothing else is asked for.
@@ -50,11 +58,12 @@ pub const DEFAULT_FONT: &str = "Rounded Mplus 1c";
 /// from: ARIB STD-B24 profile A.
 const DEFAULT_PLANE: (i32, i32) = (960, 540);
 
-/// The character a DRCS glyph shows when nothing can be substituted for it.
+/// What a DRCS character falls back to when its glyph was never transmitted.
 ///
-/// GETA is what every ARIB decoder puts there. A DRCS glyph is a bitmap the
-/// broadcast defined on the fly, so the honest rendering is to draw it — which
-/// ASS can do, as a `\p1` vector drawing, and this renderer does not do yet.
+/// GETA is what every ARIB decoder shows for a character it cannot draw. It
+/// should be rare here: a glyph that *was* transmitted is drawn as a vector
+/// outline rather than substituted, so this is only for a stream that used a
+/// DRCS code without defining it.
 const GETA: &str = "〓";
 
 #[derive(Clone, Debug)]
@@ -138,7 +147,7 @@ fn write_caption(
         // behind the text, which is what makes a caption readable over the
         // picture, and an outline is not the same shape.
         write_backgrounds(out, region, &start, &end, scale);
-        write_text(out, region, &start, &end, scale);
+        write_text(out, region, &start, &end, scale, &caption.drcs);
     }
 }
 
@@ -171,11 +180,28 @@ fn write_backgrounds(
 
 /// One `Dialogue` per run of cells sharing the metrics that decide where the
 /// next character lands; colour and emphasis change inline within a run.
-fn write_text(out: &mut String, region: &CaptionRegion, start: &str, end: &str, scale: Scale) {
+///
+/// A DRCS cell breaks the run and becomes a drawing of its own. It has to: the
+/// pen inside a `Dialogue` advances by glyph, and a drawing does not advance it
+/// at all, so anything after one in the same line would slide left by a cell.
+fn write_text(
+    out: &mut String,
+    region: &CaptionRegion,
+    start: &str,
+    end: &str,
+    scale: Scale,
+    drcs: &HashMap<u32, Drcs>,
+) {
     for run in runs(&region.chars, |a, b| {
         Metrics::of(a, scale) == Metrics::of(b, scale)
+            && glyph_of(a, drcs).is_none()
+            && glyph_of(b, drcs).is_none()
     }) {
         let first = &run[0];
+        if let Some(glyph) = glyph_of(first, drcs) {
+            write_glyph(out, first, glyph, start, end, scale);
+            continue;
+        }
         // The first character's appearance belongs in the same override block
         // as the position; only a later change needs one of its own.
         let mut head = String::new();
@@ -200,6 +226,123 @@ fn write_text(out: &mut String, region: &CaptionRegion, start: &str, end: &str, 
             Metrics::of(first, scale),
         );
     }
+}
+
+/// The DRCS glyph a cell draws, if it draws one.
+///
+/// A glyph the replacement table resolved is *not* one of these: once the
+/// character is known, a font draws it better than a 36×36 stencil does.
+fn glyph_of<'a>(ch: &CaptionChar, drcs: &'a HashMap<u32, Drcs>) -> Option<&'a Drcs> {
+    let CharBody::Drcs { code } = ch.body else {
+        return None;
+    };
+    drcs.get(&code)
+        .filter(|g| g.width > 0 && g.height > 0 && !g.pixels.is_empty())
+}
+
+/// A DRCS glyph as a vector outline: one rectangle per run of set pixels.
+///
+/// This is what keeps a broadcast's own characters on screen without a font
+/// that has them and without a replacement table that names them — the bitmap
+/// *was* transmitted, so there is nothing to look up, only something to draw.
+///
+/// The path is in the bitmap's own pixel coordinates and `\fscx`/`\fscy` scale
+/// it into the cell, which keeps the numbers small and exact. Both of those
+/// hold for libass by measurement: it scales drawings, and `\an7\pos` anchors
+/// the path's own origin rather than the ink's bounding box, so a glyph with an
+/// empty left column still lands where the cell is.
+fn write_glyph(
+    out: &mut String,
+    ch: &CaptionChar,
+    glyph: &Drcs,
+    start: &str,
+    end: &str,
+    scale: Scale,
+) {
+    let cell_w = ch.char_width as f32 * ch.char_horizontal_scale * scale.sx;
+    let cell_h = ch.char_height as f32 * ch.char_vertical_scale * scale.sy;
+    let fscx = num(100.0 * cell_w / glyph.width as f32);
+    let fscy = num(100.0 * cell_h / glyph.height as f32);
+    let x = scale.x(ch.x);
+    // The same seat a text cell gets: the character box centred in the section,
+    // with the line spacing half above and half below. Drawing it at the top of
+    // the section instead — which is where the coordinate is — leaves a DRCS
+    // character riding above the words either side of it, by half the spacing.
+    let y = scale.yf(ch.y as f32 + (ch.section_height() as f32 - cell_h / scale.sy) / 2.0);
+
+    // A two-level glyph is a stencil and this runs once. A deeper one uses its
+    // extra levels as coverage, which becomes one drawing per level at a
+    // proportion of the text colour's alpha — ASS fills a path with one colour,
+    // so partial coverage has to be partial transparency.
+    for level in 1..glyph.depth.max(2) as u8 {
+        let rects = ink(glyph, level);
+        if rects.is_empty() {
+            continue;
+        }
+        let mut path = String::new();
+        for (rx, ry, rw, rh) in rects {
+            let (x2, y2) = (rx + rw, ry + rh);
+            let _ = write!(path, "m {rx} {ry} l {x2} {ry} l {x2} {y2} l {rx} {y2} ");
+        }
+        let opacity = ch.text_color.a as u32 * level as u32 / (glyph.depth.max(2) - 1);
+        let _ = writeln!(
+            out,
+            "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\
+             \\fscx{fscx}\\fscy{fscy}\\1c{}\\1a&H{:02X}&}}{}{{\\p0}}",
+            colour(ch.text_color),
+            255 - opacity.min(255) as u8,
+            path.trim_end(),
+        );
+    }
+}
+
+/// The pixels at one level, merged into as few rectangles as possible.
+///
+/// Row by row, extending a rectangle downwards while the row below repeats it.
+/// Worth the few lines: a DRCS glyph is often sent at double height with every
+/// row duplicated, and a rectangle per row would double the path for nothing.
+fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
+    let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
+    // (x, width, first row) for the rectangles still growing downwards.
+    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+
+    for y in 0..glyph.height {
+        let mut row: Vec<(u32, u32)> = Vec::new();
+        let mut x = 0;
+        while x < glyph.width {
+            if glyph.level(x, y) != level {
+                x += 1;
+                continue;
+            }
+            let from = x;
+            while x < glyph.width && glyph.level(x, y) == level {
+                x += 1;
+            }
+            row.push((from, x - from));
+        }
+
+        let mut still_open = Vec::with_capacity(row.len());
+        for (rx, rw) in row {
+            match open.iter().position(|&(ox, ow, _)| ox == rx && ow == rw) {
+                Some(i) => {
+                    let (_, _, top) = open.remove(i);
+                    still_open.push((rx, rw, top));
+                }
+                None => still_open.push((rx, rw, y)),
+            }
+        }
+        for (ox, ow, top) in open.drain(..) {
+            done.push((ox, top, ow, y - top));
+        }
+        open = still_open;
+    }
+    for (ox, ow, top) in open {
+        done.push((ox, top, ow, glyph.height - top));
+    }
+
+    // Reading order, so the same glyph always produces the same path.
+    done.sort_unstable_by_key(|&(x, y, _, _)| (y, x));
+    done
 }
 
 /// The override tags that turn the previous character's appearance into this
@@ -544,12 +687,109 @@ mod tests {
         assert!(script.contains("\\fs18\\fscx100"), "{script}");
     }
 
+    /// A glyph that was never transmitted is all a text renderer ever has.
     #[test]
-    fn a_drcs_glyph_with_no_replacement_shows_geta() {
+    fn a_drcs_code_with_no_glyph_shows_geta() {
         let mut drcs = cell(120, 400, "");
         drcs.body = CharBody::Drcs { code: 0x41 };
         let script = render(caption_of(vec![drcs]));
         assert!(script.contains(GETA), "{script}");
+    }
+
+    /// A four-pixel-wide glyph: a filled top row, then a two-pixel column down
+    /// the middle for three rows. Packed one bit per pixel, MSB first.
+    fn stencil() -> Drcs {
+        let rows = [0b1111u8, 0b0110, 0b0110, 0b0110];
+        let mut bits = 0u16;
+        for (i, row) in rows.iter().enumerate() {
+            bits |= (*row as u16) << (12 - i * 4);
+        }
+        Drcs {
+            width: 4,
+            height: 4,
+            depth: 2,
+            depth_bits: 1,
+            pixels: bits.to_be_bytes().to_vec(),
+            md5: "test".into(),
+            alternative: None,
+        }
+    }
+
+    fn drcs_caption(code: u32, chars: Vec<CaptionChar>) -> Caption {
+        let mut caption = caption_of(chars);
+        caption.drcs.insert(code, stencil());
+        caption
+    }
+
+    /// The point of the whole exercise: a character no font has, on screen.
+    #[test]
+    fn a_drcs_glyph_is_drawn_as_an_outline() {
+        let mut drcs = cell(120, 400, "");
+        drcs.body = CharBody::Drcs { code: 0x41 };
+        let script = render(drcs_caption(0x41, vec![drcs]));
+
+        assert!(!script.contains(GETA), "drawn, not substituted:\n{script}");
+        // The cell is 18 wide (36 × 0.5) and 36 tall, the bitmap 4 × 4.
+        assert!(
+            script.contains("\\p1\\bord0\\shad0\\fscx450\\fscy900"),
+            "{script}"
+        );
+        // Two rectangles, in reading order: the full top row, then the column
+        // below it merged down three rows rather than drawn as three.
+        assert!(
+            script.contains("}m 0 0 l 4 0 l 4 1 l 0 1 m 1 1 l 3 1 l 3 4 l 1 4{\\p0}"),
+            "{script}"
+        );
+    }
+
+    /// A drawing does not advance the pen, so a cell after one has to start a
+    /// `Dialogue` of its own or it slides a cell to the left.
+    #[test]
+    fn a_glyph_breaks_the_run_around_it() {
+        let mut drcs = cell(140, 400, "");
+        drcs.body = CharBody::Drcs { code: 0x41 };
+        let script = render(drcs_caption(
+            0x41,
+            vec![cell(120, 400, "あ"), drcs, cell(160, 400, "い")],
+        ));
+        // Text before, glyph, text after — three lines, each positioned.
+        assert_eq!(script.matches("Dialogue: 1,").count(), 3, "{script}");
+        assert!(script.contains("\\pos(120,430)"), "{script}");
+        assert!(script.contains("\\pos(140,412)"), "{script}");
+        assert!(script.contains("\\pos(160,430)"), "{script}");
+    }
+
+    /// Deeper glyphs use their extra levels as coverage. ASS fills a path with
+    /// one colour, so each level becomes its own drawing at its own alpha.
+    #[test]
+    // The literal below is grouped by pixel, two bits each, not by nibble.
+    #[allow(clippy::unusual_byte_groupings)]
+    fn a_multi_level_glyph_becomes_one_drawing_per_level() {
+        let mut glyph = stencil();
+        glyph.depth = 4;
+        glyph.depth_bits = 2;
+        // Two pixels wide: levels 1 and 3 on the first row, nothing after.
+        glyph.width = 2;
+        glyph.height = 1;
+        glyph.pixels = vec![0b01_11_0000];
+
+        let mut drcs = cell(120, 400, "");
+        drcs.body = CharBody::Drcs { code: 0x41 };
+        let mut caption = caption_of(vec![drcs]);
+        caption.drcs.insert(0x41, glyph);
+        let script = render(caption);
+
+        // A third of the way opaque, and fully opaque. Nothing for level 2.
+        assert!(
+            script.contains("\\1a&HAA&}m 0 0 l 1 0 l 1 1 l 0 1"),
+            "{script}"
+        );
+        assert!(
+            script.contains("\\1a&H00&}m 1 0 l 2 0 l 2 1 l 1 1"),
+            "{script}"
+        );
+        // \fscy only ever appears on a glyph drawing, so it counts them.
+        assert_eq!(script.matches("\\fscy").count(), 2, "one drawing per level");
     }
 
     #[test]
