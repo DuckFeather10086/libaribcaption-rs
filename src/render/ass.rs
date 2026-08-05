@@ -274,8 +274,12 @@ fn write_glyph(
     // extra levels as coverage, which becomes one drawing per level at a
     // proportion of the text colour's alpha — ASS fills a path with one colour,
     // so partial coverage has to be partial transparency.
-    for level in 1..glyph.depth.max(2) as u8 {
-        let rects = ink(glyph, level);
+    // The standard allows a depth this loop could not index — `level` is a
+    // byte — so it is clamped rather than cast, where a cast would wrap to an
+    // empty range and draw nothing at all.
+    let levels = glyph.depth.clamp(2, 256);
+    for level in 1..levels {
+        let rects = ink(glyph, level as u8);
         if rects.is_empty() {
             continue;
         }
@@ -284,7 +288,7 @@ fn write_glyph(
             let (x2, y2) = (rx + rw, ry + rh);
             let _ = write!(path, "m {rx} {ry} l {x2} {ry} l {x2} {y2} l {rx} {y2} ");
         }
-        let opacity = ch.text_color.a as u32 * level as u32 / (glyph.depth.max(2) - 1);
+        let opacity = ch.text_color.a as u32 * level / (levels - 1);
         let _ = writeln!(
             out,
             "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\

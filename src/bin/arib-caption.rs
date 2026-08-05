@@ -6,12 +6,14 @@
 //!   arib-caption ass   [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass
 //!   arib-caption cues  [--pid 0x130]             < stream.ts
 //!   arib-caption dump  [--pid 0x130] [--limit N] < stream.ts
+//!   arib-caption drcs  [--pid 0x130]             < stream.ts
 //!   arib-caption pids                            < stream.ts
 //!
 //! `text` is for reading, `vtt` and `ass` write a subtitle file to sit beside a
 //! recording, `cues` streams one JSON object per cue for a program that is
-//! segmenting a live stream, and `dump` shows the data groups underneath —
-//! which is what to look at when the text comes out empty.
+//! segmenting a live stream, `drcs` draws the glyphs a stream defined for
+//! itself, and `dump` shows the data groups underneath — which is what to look
+//! at when the text comes out empty.
 //!
 //! `vtt` keeps the words; `ass` keeps where they were, what colour, and how
 //! wide the cells were, which is what a player with libass can draw back.
@@ -553,19 +555,19 @@ fn for_each_caption(
     mut f: impl FnMut(Caption) -> bool,
 ) -> Stats {
     let mut decoder = Decoder::new(CaptionKind::Caption, options);
-    let mut stats = Stats::default();
-    stats.start_pts = for_each_pes(pid, |packet| {
+    let mut errors = 0usize;
+    let start_pts = for_each_pes(pid, |packet| {
         match decoder.decode(&packet.payload, packet.pts_ms()) {
             Ok(Some(caption)) => f(caption),
             Ok(None) => true,
             Err(e) => {
                 eprintln!("arib-caption: {e}");
-                stats.errors += 1;
+                errors += 1;
                 true
             }
         }
     });
-    stats
+    Stats { errors, start_pts }
 }
 
 /// How far into the stream to keep looking for the media streams' first PTS.
