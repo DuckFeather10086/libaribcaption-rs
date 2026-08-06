@@ -3,7 +3,8 @@
 //! Usage:
 //!   arib-caption text  [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption vtt   [--pid 0x130] [--anchor A] < stream.ts > subs.vtt
-//!   arib-caption ass   [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass
+//!   arib-caption ass   [--pid 0x130] [--anchor A] [--font NAME] [--font-ratio R]
+//!                                                  < rec.ts > rec.ass
 //!   arib-caption cues  [--pid 0x130]             < stream.ts
 //!   arib-caption dump  [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption drcs  [--pid 0x130]             < stream.ts
@@ -38,6 +39,7 @@ fn main() {
     let mut limit: Option<usize> = None;
     let mut anchor = Anchor::Auto;
     let mut font = ass::DEFAULT_FONT.to_string();
+    let mut font_ratio = ass::DEFAULT_FONT_SIZE_RATIO;
 
     let mut i = 1;
     while i < args.len() {
@@ -70,6 +72,22 @@ fn main() {
                 font = v.clone();
                 i += 2;
             }
+            // The one thing a script cannot say about the font it names: ASS
+            // sizes are line boxes, so the em a cell wants has to be asked for
+            // multiplied by the font's own usWinAscent+usWinDescent over its
+            // unitsPerEm. --font without this leaves the text a few percent off
+            // the grid; the default is right for the default font.
+            "--font-ratio" => {
+                let Some(v) = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| *v > 0.0)
+                else {
+                    fail("--font-ratio wants the font's line box over its em, e.g. 1.395");
+                };
+                font_ratio = v;
+                i += 2;
+            }
             "-h" | "--help" => {
                 usage();
                 return;
@@ -81,7 +99,7 @@ fn main() {
     match command {
         "text" => text(pid, limit),
         "vtt" => write_vtt(pid, anchor),
-        "ass" => write_ass(pid, anchor, font),
+        "ass" => write_ass(pid, anchor, font, font_ratio),
         "cues" => cues(pid),
         "dump" => dump(pid, limit),
         "drcs" => drcs(pid),
@@ -94,7 +112,10 @@ fn main() {
 fn usage() {
     println!("arib-caption text [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption vtt  [--pid 0x130] [--anchor A] < stream.ts > subs.vtt");
-    println!("arib-caption ass  [--pid 0x130] [--anchor A] [--font NAME] < rec.ts > rec.ass");
+    println!(
+        "arib-caption ass  [--pid 0x130] [--anchor A] [--font NAME] [--font-ratio R] \
+         < rec.ts > rec.ass"
+    );
     println!("arib-caption cues [--pid 0x130] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption drcs [--pid 0x130] < stream.ts");
@@ -252,7 +273,7 @@ fn write_vtt(pid: Option<u16>, anchor: Anchor) {
 
 /// An ASS script for the whole stream: the words where they were sent, in the
 /// colours they were sent in.
-fn write_ass(pid: Option<u16>, anchor: Anchor, font: String) {
+fn write_ass(pid: Option<u16>, anchor: Anchor, font: String, font_ratio: f32) {
     // Half-width text has to stay fullwidth here and be squeezed by \fscx: a
     // halfwidth glyph advances half an em where the cell expects a full one,
     // and the line walks off the grid the broadcast laid it out on.
@@ -286,7 +307,16 @@ fn write_ass(pid: Option<u16>, anchor: Anchor, font: String) {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let _ = out.write_all(ass::to_file(&events, &ass::Options { font }).as_bytes());
+    let _ = out.write_all(
+        ass::to_file(
+            &events,
+            &ass::Options {
+                font,
+                font_size_ratio: font_ratio,
+            },
+        )
+        .as_bytes(),
+    );
     eprintln!(
         "arib-caption: {} captions, time zero at PTS {base} ms",
         events.len()
