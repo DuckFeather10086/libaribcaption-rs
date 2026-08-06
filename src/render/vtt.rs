@@ -119,6 +119,29 @@ fn is_top(caption: &Caption) -> bool {
     any && all_top
 }
 
+/// Where a caption sits when the broadcast did not move it up.
+///
+/// Not the browser's own default, which is nowhere near the bottom of the
+/// picture: a browser reserves room for its control bar whether or not the
+/// controls are showing — measured at 13.6% of the picture height in Chromium
+/// 1217 — and a subtitle floating in the lower third of the frame is what that
+/// looks like. Snap-to-lines cannot go below that reservation (`line:-1` lands
+/// in exactly the same place as `line:auto`), so the percentage form is the way
+/// down: 94% leaves the caption clear of the progress bar, which sits at about
+/// 96%, and is roughly where a television puts one. Measured there at 5.6% of
+/// the picture height, and a caption of two, three or four lines grows *upward*
+/// from it rather than off the bottom.
+///
+/// Bare, with no line alignment after it. WebVTT allows `line:94%,end` and
+/// hls.js parses it, but Chromium's own parser throws the whole setting away
+/// when it sees the comma (`cue.line` comes back `auto`, which is how this was
+/// first shipped wrong) — and it has no `lineAlign` to align with in the first
+/// place, since it places a percentage line by the box's bottom edge anyway.
+///
+/// `internal/caption` in ferrite writes the same setting for the live rendition;
+/// the two have to agree or a channel's captions move when you record it.
+const BOTTOM_LINE: &str = "line:94%";
+
 /// `HH:MM:SS.mmm`, the only timestamp form WebVTT accepts for hours.
 pub fn timestamp(ms: i64) -> String {
     let ms = ms.max(0);
@@ -152,6 +175,8 @@ impl Cue {
             // Two lines down from the top, which clears the channel logos that
             // sit in the corner.
             let _ = write!(out, " line:1");
+        } else {
+            let _ = write!(out, " {BOTTOM_LINE}");
         }
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", escape(&self.text));
@@ -297,6 +322,27 @@ mod tests {
             .push(&caption(1_000, "つぎ", Duration::Indefinite))
             .unwrap();
         assert_eq!(cue.text, "つづく");
+    }
+
+    /// A caption the broadcast left at the bottom is placed by us and not left
+    /// to the player's default, which reserves room for a control bar and puts
+    /// the words in the lower third of the picture.
+    #[test]
+    fn ordinary_captions_are_placed_just_above_the_progress_bar() {
+        let mut stream = CueStream::new();
+        stream.push(&caption(0, "した", Duration::Indefinite));
+        let cue = stream
+            .push(&caption(1_000, "つぎ", Duration::Indefinite))
+            .unwrap();
+        assert!(!cue.top);
+        let block = cue.to_block();
+        assert!(block.contains("line:94%"), "{block}");
+        // The percentage form is what turns snapping off, so the setting has to
+        // carry the % — a bare `line:94` would be the 94th line from the top.
+        assert!(!block.contains("line:94\n"), "{block}");
+        // And nothing after the percentage: a line alignment there makes
+        // Chromium discard the setting altogether.
+        assert!(!block.contains("line:94%,"), "{block}");
     }
 
     #[test]
