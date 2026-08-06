@@ -24,6 +24,12 @@
 //! rather than `\an7` against its top. Both are the same for a font whose line
 //! box is exactly one em; only `\an4` stays right for a font where it is not.
 //!
+//! And no font is: `\fs` asks for the *line box*, which a player divides by the
+//! font's own `usWinAscent + usWinDescent` to reach an em. A cell's height
+//! therefore has to be asked for multiplied back out — see
+//! [`DEFAULT_FONT_SIZE_RATIO`], which is the one number here that depends on
+//! which font renders the script.
+//!
 //! DRCS glyphs are drawn rather than substituted. A DRCS character is a bitmap
 //! the broadcast defined on the fly for something no code set has, and ASS can
 //! draw a bitmap: one `\p1` rectangle per run of set pixels, scaled into the
@@ -54,6 +60,23 @@ use crate::render::timeline::Timed;
 /// rendering all three.
 pub const DEFAULT_FONT: &str = "Rounded Mplus 1c";
 
+/// How much taller than an em [`DEFAULT_FONT`]'s own line box is.
+///
+/// `Fontsize` in ASS is not the em. libass, following VSFilter, scales the face
+/// so that the font's `usWinAscent + usWinDescent` comes out at the size asked
+/// for — so a 36-unit em has to be *asked for* as 36 × this ratio, and a script
+/// that asks for 36 puts a 26-unit glyph in the 36-unit cell it drew a
+/// background for. That is what this renderer did until it was measured against
+/// libass: text a quarter short of the pitch the broadcast laid out, sitting
+/// small and left inside its own box.
+///
+/// 1.395 is this font's: `usWinAscent` 1075 + `usWinDescent` 320 over an
+/// `unitsPerEm` of 1000, read out of the Google Fonts release. Another font
+/// wants [`Options::font_size_ratio`] — though the CJK gothics a system
+/// substitutes when this one is absent sit around 1.45, close enough to leave a
+/// caption a few percent narrow rather than a quarter.
+pub const DEFAULT_FONT_SIZE_RATIO: f32 = 1.395;
+
 /// What the caption plane defaults to when a script has no caption to read it
 /// from: ARIB STD-B24 profile A.
 const DEFAULT_PLANE: (i32, i32) = (960, 540);
@@ -69,12 +92,16 @@ const GETA: &str = "〓";
 #[derive(Clone, Debug)]
 pub struct Options {
     pub font: String,
+    /// The font's line box over its em — see [`DEFAULT_FONT_SIZE_RATIO`]. Every
+    /// `\fs` is multiplied by it, because that is what a player divides by.
+    pub font_size_ratio: f32,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             font: DEFAULT_FONT.to_string(),
+            font_size_ratio: DEFAULT_FONT_SIZE_RATIO,
         }
     }
 }
@@ -89,7 +116,14 @@ pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
     let plane = plane_of(captions);
     let mut out = header(plane, options);
     for timed in captions {
-        write_caption(&mut out, &timed.value, timed.start_ms, timed.end_ms, plane);
+        write_caption(
+            &mut out,
+            &timed.value,
+            timed.start_ms,
+            timed.end_ms,
+            plane,
+            options.font_size_ratio,
+        );
     }
     out
 }
@@ -118,11 +152,15 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
     );
     // Everything that matters is overridden per line; this only has to be a
     // style that adds nothing of its own — no outline, no shadow, no margins.
+    // Its size is the profile's standard body asked for the way ASS wants it
+    // (see DEFAULT_FONT_SIZE_RATIO), so a player that somehow drew a line
+    // without the overrides would still draw it at a cell's height.
     let _ = writeln!(
         out,
-        "Style: Default,{},36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
+        "Style: Default,{},{},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
          0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n",
-        options.font
+        options.font,
+        num(36.0 * options.font_size_ratio)
     );
 
     out.push_str("[Events]\n");
@@ -139,6 +177,7 @@ fn write_caption(
     start_ms: i64,
     end_ms: i64,
     plane: (i32, i32),
+    font_size_ratio: f32,
 ) {
     let scale = Scale::to(plane, caption);
     let (start, end) = (timestamp(start_ms), timestamp(end_ms));
@@ -147,7 +186,15 @@ fn write_caption(
         // behind the text, which is what makes a caption readable over the
         // picture, and an outline is not the same shape.
         write_backgrounds(out, region, &start, &end, scale);
-        write_text(out, region, &start, &end, scale, &caption.drcs);
+        write_text(
+            out,
+            region,
+            &start,
+            &end,
+            scale,
+            &caption.drcs,
+            font_size_ratio,
+        );
     }
 }
 
@@ -191,9 +238,10 @@ fn write_text(
     end: &str,
     scale: Scale,
     drcs: &HashMap<u32, Drcs>,
+    ratio: f32,
 ) {
     for run in runs(&region.chars, |a, b| {
-        Metrics::of(a, scale) == Metrics::of(b, scale)
+        Metrics::of(a, scale, ratio) == Metrics::of(b, scale, ratio)
             && glyph_of(a, drcs).is_none()
             && glyph_of(b, drcs).is_none()
     }) {
@@ -223,7 +271,7 @@ fn write_text(
             scale.x(first.x),
             // The middle of the cell, not its top: see the module docs.
             scale.yf(first.y as f32 + first.section_height() as f32 / 2.0),
-            Metrics::of(first, scale),
+            Metrics::of(first, scale, ratio),
         );
     }
 }
@@ -398,34 +446,45 @@ fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
 
 /// The size and spacing of one cell, expressed the way ASS expresses them.
 ///
-/// `\fs` is the em box, which for a CJK glyph is also its advance, so all three
-/// follow from the cell: the em is the cell's height, the horizontal scale is
-/// what squeezes a square glyph into a cell that may not be square, and the
-/// letter spacing makes up the difference between the glyph and the pitch the
-/// broadcast advanced by. libass scales `\fsp` by `\fscx` — measured, not
-/// assumed — which is why the spacing below is in unscaled em units.
+/// The em is the cell's height, and for a CJK glyph that is also its advance, so
+/// the rest follows from the cell: the horizontal scale squeezes a square glyph
+/// into a cell that may not be square, and the letter spacing makes up the
+/// difference between the glyph and the pitch the broadcast advanced by. libass
+/// scales `\fsp` by `\fscx` — measured, not assumed — which is why the spacing
+/// below is in unscaled em units.
+///
+/// What ASS will not let you say is the em itself: `\fs` asks for the *line box*
+/// and the player divides by the font's own proportions to get there. So the em
+/// is what everything here is computed from, and `\fs` is that em multiplied
+/// back out by [`Options::font_size_ratio`] at the last moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Metrics {
-    fs: f32,
+    em: f32,
+    ratio: f32,
     fscx: f32,
     fsp: f32,
 }
 
 impl Metrics {
-    fn of(ch: &CaptionChar, scale: Scale) -> Metrics {
-        let fs = ch.char_height as f32 * ch.char_vertical_scale * scale.sy;
+    fn of(ch: &CaptionChar, scale: Scale, ratio: f32) -> Metrics {
+        let em = ch.char_height as f32 * ch.char_vertical_scale * scale.sy;
         let glyph_width = ch.char_width as f32 * ch.char_horizontal_scale * scale.sx;
-        let fscx = if fs > 0.0 {
-            100.0 * glyph_width / fs
+        let fscx = if em > 0.0 {
+            100.0 * glyph_width / em
         } else {
             100.0
         };
         let fsp = if ch.char_width > 0 {
-            ch.char_horizontal_spacing as f32 * fs / ch.char_width as f32
+            ch.char_horizontal_spacing as f32 * em / ch.char_width as f32
         } else {
             0.0
         };
-        Metrics { fs, fscx, fsp }
+        Metrics {
+            em,
+            ratio,
+            fscx,
+            fsp,
+        }
     }
 }
 
@@ -434,7 +493,7 @@ impl std::fmt::Display for Metrics {
         write!(
             f,
             "\\fs{}\\fscx{}\\fsp{}",
-            num(self.fs),
+            num(self.em * self.ratio),
             num(self.fscx),
             num(self.fsp)
         )
@@ -601,6 +660,9 @@ mod tests {
         }
     }
 
+    /// Rendered with a font whose line box *is* its em, so every size below
+    /// reads in the cell units the broadcast sent. The multiplier a real font
+    /// needs has a test of its own.
     fn render(caption: Caption) -> String {
         to_file(
             &[Timed {
@@ -608,7 +670,10 @@ mod tests {
                 end_ms: 4_250,
                 value: caption,
             }],
-            &Options::default(),
+            &Options {
+                font_size_ratio: 1.0,
+                ..Options::default()
+            },
         )
     }
 
@@ -638,6 +703,34 @@ mod tests {
         // Both cells are one Dialogue: same metrics, contiguous.
         assert_eq!(script.matches("Dialogue: 1,").count(), 1, "{script}");
         assert!(script.contains("あい"), "{script}");
+    }
+
+    /// `\fs` is the font's line box and not its em, so a cell's height has to be
+    /// asked for multiplied by the font's own proportions. Getting this wrong is
+    /// not subtle: at 1.395 the glyphs come out at 72% of the cell they have a
+    /// background drawn for, short of the pitch and hugging the left of it.
+    #[test]
+    fn the_font_size_asks_for_the_line_box_not_the_em() {
+        let script = to_file(
+            &[Timed {
+                start_ms: 0,
+                end_ms: 1_000,
+                value: caption_of(vec![{
+                    let mut c = cell(120, 400, "あ");
+                    c.char_horizontal_scale = 1.0;
+                    c
+                }]),
+            }],
+            &Options::default(),
+        );
+        // 36 × 1.395, while everything derived from the em is untouched: the
+        // glyph still fills its cell and the pen still advances by the pitch.
+        assert!(script.contains("\\fs50.22\\fscx100\\fsp4"), "{script}");
+        // And the style's own size follows the same convention.
+        assert!(
+            script.contains(&format!("{},50.22,", DEFAULT_FONT)),
+            "{script}"
+        );
     }
 
     #[test]
