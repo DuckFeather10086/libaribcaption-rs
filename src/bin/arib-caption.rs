@@ -5,7 +5,7 @@
 //!   arib-caption vtt   [--pid 0x130] [--anchor A] < stream.ts > subs.vtt
 //!   arib-caption ass   [--pid 0x130] [--anchor A] [--font NAME] [--font-ratio R]
 //!                                                  < rec.ts > rec.ass
-//!   arib-caption cues  [--pid 0x130]             < stream.ts
+//!   arib-caption cues  [--pid 0x130] [--regions] < stream.ts
 //!   arib-caption dump  [--pid 0x130] [--limit N] < stream.ts
 //!   arib-caption drcs  [--pid 0x130]             < stream.ts
 //!   arib-caption pids                            < stream.ts
@@ -18,15 +18,19 @@
 //!
 //! `vtt` keeps the words; `ass` keeps where they were, what colour, and how
 //! wide the cells were, which is what a player with libass can draw back.
+//! `cues --regions` keeps all of that too, but as the model rather than as a
+//! rendering — for a consumer that is going to draw the caption itself.
 //!
 //! With no `--pid` the caption PID comes from the PMT: it differs per service,
 //! and the superimpose stream looks identical apart from its component tag.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind};
 use arib_caption::render::ass;
+use arib_caption::render::json;
 use arib_caption::render::timeline::{self, Timed, Timeline};
 use arib_caption::render::vtt::{self, Cue, CueStream};
 use arib_caption::ts::{self, PacketSplitter, PesAssembler, PesPacket, ServiceScanner};
@@ -40,6 +44,7 @@ fn main() {
     let mut anchor = Anchor::Auto;
     let mut font = ass::DEFAULT_FONT.to_string();
     let mut font_ratio = ass::DEFAULT_FONT_SIZE_RATIO;
+    let mut regions = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -88,6 +93,12 @@ fn main() {
                 font_ratio = v;
                 i += 2;
             }
+            // Off by default: a consumer that only wants the words should not
+            // pay several kilobytes a caption for the ones it will throw away.
+            "--regions" => {
+                regions = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 usage();
                 return;
@@ -100,7 +111,7 @@ fn main() {
         "text" => text(pid, limit),
         "vtt" => write_vtt(pid, anchor),
         "ass" => write_ass(pid, anchor, font, font_ratio),
-        "cues" => cues(pid),
+        "cues" => cues(pid, regions),
         "dump" => dump(pid, limit),
         "drcs" => drcs(pid),
         "pids" => pids(),
@@ -116,7 +127,7 @@ fn usage() {
         "arib-caption ass  [--pid 0x130] [--anchor A] [--font NAME] [--font-ratio R] \
          < rec.ts > rec.ass"
     );
-    println!("arib-caption cues [--pid 0x130] < stream.ts");
+    println!("arib-caption cues [--pid 0x130] [--regions] < stream.ts");
     println!("arib-caption dump [--pid 0x130] [--limit N] < stream.ts");
     println!("arib-caption drcs [--pid 0x130] < stream.ts");
     println!("arib-caption pids < stream.ts");
@@ -126,6 +137,10 @@ fn usage() {
     println!("  caption  the first caption's own PTS");
     println!("  raw      none; times stay broadcast PTS, as the live `cues` form needs");
     println!("  <ms>     that many milliseconds of PTS");
+    println!();
+    println!("--regions adds the whole caption model to each `cues` line — where the");
+    println!("  cells were, their colours, sizes and DRCS bitmaps — for a consumer");
+    println!("  that draws the caption itself instead of showing the words.");
 }
 
 /// What a sidecar's time zero is measured from.
@@ -336,58 +351,70 @@ fn write_ass(pid: Option<u16>, anchor: Anchor, font: String, font_ratio: f32) {
 /// closed form is what makes a live subtitle track late — the end arrives with
 /// the next caption, and Japanese captions are 2 to 8 seconds apart, by which
 /// time the segment the cue belonged in has already been fetched.
-fn cues(pid: Option<u16>) {
+///
+/// With `--regions` each line also carries the caption itself — `"caption":{…}`,
+/// see [`render::json`] — for a consumer that draws it rather than showing the
+/// words. Both forms come off **one** decode: a second child reading a second
+/// copy of the same TS to produce the same captions twice is the thing this
+/// flag exists to avoid.
+fn cues(pid: Option<u16>, regions: bool) {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut stream = CueStream::new();
+    // The caption each open cue came from, keyed by its PTS — which is the
+    // `start_ms` of every cue the stream will ever emit for it. Keeping them
+    // beside the CueStream rather than running a second Timeline is what
+    // guarantees the two forms describe the same caption: a Timeline of
+    // `Caption` closes on `regions.is_empty()` where CueStream closes on the
+    // *text* being empty, and a caption of undrawable DRCS is the case where
+    // those two disagree.
+    let mut recent: VecDeque<(i64, String)> = VecDeque::new();
 
-    let emit = |out: &mut dyn Write, cue: &Cue, open: bool| {
-        // Five fields and no dependency: escape what JSON requires and nothing
-        // more.
-        let _ = writeln!(
+    let emit = |out: &mut dyn Write, cue: &Cue, open: bool, recent: &VecDeque<(i64, String)>| {
+        let _ = write!(
             out,
-            r#"{{"start_ms":{},"end_ms":{},"open":{},"top":{},"text":"{}"}}"#,
+            r#"{{"start_ms":{},"end_ms":{},"open":{},"top":{},"text":"{}""#,
             cue.start_ms,
             cue.end_ms,
             open,
             cue.top,
-            json_escape(&cue.text)
+            json::escape(&cue.text)
         );
+        if let Some((_, caption)) = recent.iter().find(|(pts, _)| *pts == cue.start_ms) {
+            let _ = write!(out, r#","caption":{caption}"#);
+        }
+        let _ = writeln!(out, "}}");
         // A consumer is waiting on this line to write a segment; buffering it
         // would put the subtitle behind the picture.
         let _ = out.flush();
     };
 
     for_each_caption(pid, Options::default(), |caption| {
+        if regions {
+            if let Some(pts) = caption.pts_ms {
+                if !caption.is_empty() {
+                    recent.push_back((pts, json::caption(&caption)));
+                    // Two is all the protocol needs — a cue is emitted open at
+                    // the caption that opened it and closed at the next one —
+                    // and a handful covers a decoder that emits several before
+                    // anything closes.
+                    while recent.len() > 8 {
+                        recent.pop_front();
+                    }
+                }
+            }
+        }
         if let Some(cue) = stream.push(&caption) {
-            emit(&mut out, &cue, false);
+            emit(&mut out, &cue, false, &recent);
         }
         if let Some(cue) = stream.pending() {
-            emit(&mut out, &cue, true);
+            emit(&mut out, &cue, true, &recent);
         }
         true
     });
     if let Some(cue) = stream.flush() {
-        emit(&mut out, &cue, false);
+        emit(&mut out, &cue, false, &recent);
     }
-}
-
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Every distinct DRCS glyph in the stream, drawn.

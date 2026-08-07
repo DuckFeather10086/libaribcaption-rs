@@ -9,6 +9,8 @@ TS ──► ts::PesAssembler ──► pes::parse ──► decoder::Decoder �
                                                                     │
                                              render::vtt (live) ◄────┤
                                         render::ass (recordings) ◄───┤
+                                       render::json (a renderer  ◄───┤
+                                        in another process)          │
                                       render::bitmap (recordings) ◄──┘
 ```
 
@@ -16,7 +18,9 @@ TS ──► ts::PesAssembler ──► pes::parse ──► decoder::Decoder �
 DRCS glyphs — everything the broadcast sent. Each renderer then decides how
 much of that to keep. WebVTT keeps text and timing (a subtitle track a
 browser can toggle), ASS keeps the placement as well (a sidecar beside a
-recording), and a pixel renderer keeps all of it.
+recording), JSON keeps all of it by rendering none of it — the model itself,
+for a consumer that will draw the caption somewhere this process cannot reach
+— and a pixel renderer keeps all of it as pixels.
 
 No C dependencies, no bindings: the stack this belongs to cross-compiles to
 arm64 as a one-liner and should keep doing so.
@@ -45,6 +49,10 @@ Implemented:
   the caption plane, so the model's coordinates are written out unchanged.
   DRCS glyphs are drawn as vector outlines, one rectangle per run of set
   pixels, so a character no font has still appears.
+- `render::json` — no rendering at all: `model::Caption` serialised whole, DRCS
+  bitmaps base64'd exactly as transmitted, defaults omitted. `cues --regions`
+  attaches it to each live cue, which is how ferrite's browser overlay draws
+  ARIB captions on a canvas over live TV.
 
 Not yet:
 
@@ -54,7 +62,9 @@ Not yet:
   matters for the *text* forms, where a DRCS character reads as 〓;
   `arib-caption drcs` prints each glyph so a table can be built from what a
   stream actually sends.
-- Enclosures (ARIB's ruled boxes around a cell) are in the model and not drawn.
+- Enclosures (ARIB's ruled boxes around a cell) are in the model. The ASS
+  renderer does not draw them; `render::json` passes them on and ferrite's
+  browser overlay does.
 
 ## Using it
 
@@ -68,6 +78,11 @@ arib-caption text < recording.ts
 # a sidecar for a recording: words only, or words where they were sent
 arib-caption vtt < recording.ts > recording.vtt
 arib-caption ass < recording.ts > recording.ass
+
+# the live form: one JSON cue per line, flushed as it is known. --regions adds
+# the whole caption model to each line — cells, colours, sizes, DRCS bitmaps —
+# for a consumer that will draw the caption itself rather than show the words.
+arib-caption cues --regions < stream.ts
 
 # the glyphs this stream defined for itself, drawn
 arib-caption drcs < recording.ts
