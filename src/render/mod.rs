@@ -7,6 +7,9 @@
 //!   Position survives only as "this one was at the top".
 //! - [`ass`] — placement, colour and size as well, for a sidecar beside a
 //!   recording where a player will honour them.
+//! - [`json`] — no rendering at all: the model itself, for a consumer that will
+//!   draw it somewhere this process cannot reach. The live overlay in a browser
+//!   is the one that exists.
 //! - `bitmap` (next) — every pixel, including DRCS glyphs no font has, for the
 //!   recording that should look exactly like the broadcast.
 //!
@@ -16,5 +19,6 @@
 //! renderer change to none of the others.
 
 pub mod ass;
+pub mod json;
 pub mod timeline;
 pub mod vtt;
