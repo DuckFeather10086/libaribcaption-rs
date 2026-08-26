@@ -23,6 +23,26 @@ def arrays(path):
 conv = arrays(REF / "src/decoder/b24_conv_tables.hpp")
 gaiji = arrays(REF / "src/decoder/b24_gaiji_table.hpp")
 
+# One slot upstream leaves empty that the standard does not: 92区94点, the
+# broadcast's own 「No.」. It is the 37th and last additional symbol with no
+# Unicode codepoint — the other 36 are the six honorifics at 92区26-31点 and
+# the thirty instrument abbreviations at 92区56-85点, both of which upstream
+# does carry. ARIB STD-B24's own Unicode implementation puts it at U+E2C9,
+# which is where `scripts/build_gaiji_font.py` draws it, so the slot is filled
+# with that rather than left to render as GETA.
+#
+# Overlaid here rather than hand-patched into tables.rs so that a re-run
+# against a newer upstream keeps it, and asserts itself away if upstream ever
+# fills the slot in.
+GAIJI_OVERLAY = {(92, 94): 0xE2C9}
+
+for (ku, ten), codepoint in GAIJI_OVERLAY.items():
+    index = (ku - 85) * 94 + (ten - 1)
+    for table in ("kAdditionalSymbolsTable_Unicode", "kAdditionalSymbolsTable_PUA"):
+        assert gaiji[table][index] in (0, 0xfffd), \
+            f"{ku}区{ten}点 is no longer empty upstream — drop it from GAIJI_OVERLAY"
+        gaiji[table][index] = codepoint
+
 clut_src = (REF / "src/decoder/b24_colors.cpp").read_text()
 palettes = []
 for block in re.findall(r"\{\s*((?:ColorRGBA\([^)]*\),?\s*)+)\}", clut_src):

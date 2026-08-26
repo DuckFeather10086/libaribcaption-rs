@@ -221,6 +221,36 @@ mod tests {
         assert!(r.pua.is_some(), "expected a PUA alias");
     }
 
+    /// The additional symbols Unicode never encoded — the six honorifics, the
+    /// thirty instrument abbreviations, and the 「No.」 that closes 区92. They
+    /// come out as ARIB STD-B24's own Private Use Area codepoints, which is
+    /// what the gaiji font that ships with this crate draws them at
+    /// (`scripts/build_gaiji_font.py`), and the alternative is GETA.
+    #[test]
+    fn the_symbols_with_no_unicode_come_out_as_arib_pua() {
+        let at = |ten: u32| {
+            resolve_double(GraphicSet::AdditionalSymbols, 91, ten - 1, NORMAL)
+                .text
+                .chars()
+                .next()
+                .unwrap() as u32
+        };
+        // 92区56点 「(vn)」 through 92区85点 「(per)」, one PUA codepoint each.
+        assert_eq!(at(56), 0xe2a5);
+        assert_eq!(at(85), 0xe2c2);
+        // 92区94点 「No.」, which upstream's table leaves empty — filled in by
+        // gen_tables.py's overlay, and distinct from the 「№」 at 93区13点.
+        assert_eq!(at(94), 0xe2c9);
+        assert_ne!(
+            at(94),
+            resolve_double(GraphicSet::AdditionalSymbols, 92, 12, NORMAL)
+                .text
+                .chars()
+                .next()
+                .unwrap() as u32
+        );
+    }
+
     #[test]
     fn hiragana_and_alphanumeric() {
         assert_eq!(
