@@ -198,8 +198,7 @@ def stamp_metrics(font: TTFont, primary: TTFont) -> float:
 
 
 def build(args) -> None:
-    source_bytes = args.source.read_bytes()
-    digest = hashlib.sha256(source_bytes).hexdigest()
+    digest = hashlib.sha256(args.source.read_bytes()).hexdigest()
     if digest != SOURCE_SHA256 and not args.any_source:
         raise SystemExit(
             f"{args.source}: sha256 {digest}\n"
@@ -280,7 +279,8 @@ def build(args) -> None:
     print(f"family   {FAMILY} · version {args.version}.000 · em {head.unitsPerEm}")
     print(f"metrics  winAscent+winDescent / em = {ratio:.4f} (from {args.primary.name})")
     print(f"cmap     {len(final)} codepoints, {font['maxp'].numGlyphs} glyphs")
-    print(f"           of which gaiji tables: {gaiji_count}")
+    if gaiji_count != len(final):
+        print(f"           of which the gaiji tables: {gaiji_count}")
     for path in written:
         print(f"wrote    {path} ({path.stat().st_size:,} bytes)")
 
@@ -289,7 +289,9 @@ def build(args) -> None:
         print(f"proof    {args.proof}")
 
 
-def write_proof(font_path: pathlib.Path, tables_rs: pathlib.Path, out: pathlib.Path):
+def write_proof(
+    font_path: pathlib.Path, tables_rs: pathlib.Path, out: pathlib.Path
+) -> None:
     """A contact sheet of every gaiji, 区点 labelled, to look at.
 
     The one check that catches what no assertion does: a mapping that is right
