@@ -118,6 +118,43 @@ pts=13162.177 seq=A stmt lang=1 tmd=Free units=body(1),body(92)
 the moment it decodes one: most ARIB captions have no end time and run until
 the next caption replaces them.
 
+## The gaiji font
+
+A rounded gothic is a Japanese *text* font, so it stops at JIS X 0208 and the
+ARIB additional symbols are not in it — M PLUS Rounded 1c is missing **414 of
+the 529** codepoints the gaiji tables can emit: 🈑, 🅊, ⛌, the 137 additional
+kanji of 区85-86, all of 区90-94. Left to a renderer's own fallback, each one
+is drawn by a different font (on this box: GNU FreeFont for 🅊, Noto Sans CJK
+**HK** for 🈑, AR PL UKai — a Chinese brush face — for the additional kanji),
+and on a machine carrying none of them, by nothing.
+
+Thirty-seven cannot be reached that way even in principle. The six honorifics
+at 92区26-31点, the thirty instrument abbreviations at 92区56-85点 — 「(vn)」
+「(ob)」「(cemb)」… — and the 「No.」 at 92区94点 have **no Unicode codepoint**:
+not in 5.2, where every other ARIB symbol landed, and not in 17.0 either.
+They come out of the decoder as ARIB STD-B24's own Private Use Area
+codepoints, U+E290..U+E295, U+E2A5..U+E2C2 and U+E2C9, and only a font that
+covers those can ever draw them.
+
+`scripts/build_gaiji_font.py` builds one: a ~90 KB subset of
+和田研中丸ゴシック2004ARIB (public domain, and the only free font checked that
+carries the 37), covering exactly the codepoints `tables.rs` can produce and
+stamped with the primary font's em and vertical metrics so `\fs` sizes both
+faces identically. It is a **fallback** — nothing names it, it goes second in
+a font stack or is simply installed where fontconfig can see it.
+
+```bash
+7z x wlcmaru2004aribu4430.lzh          # sourceforge.net/projects/jis2004
+python3 scripts/build_gaiji_font.py \
+    --source wlcmaru2004aribu.ttf \
+    --primary ../web/public/fonts/MPLUSRounded1c-Regular-v22.woff2 \
+    --out-dir ../web/public/fonts --proof /tmp/gaiji.png
+```
+
+`--proof` writes a contact sheet of every gaiji with its 区点 beside it, which
+is the check no assertion makes: a mapping that is right about the codepoint
+and wrong about the character.
+
 ## Tests
 
 ```bash

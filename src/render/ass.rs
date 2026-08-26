@@ -48,9 +48,15 @@ use crate::render::timeline::Timed;
 /// A rounded gothic, because that is what ARIB specifies and what a television
 /// draws. This one is the Google Fonts release of the Rounded M+ lineage every
 /// ARIB tool used to recommend, which matters because the fonts those tools
-/// linked to were on file hosts that have since closed. Glyphs it lacks — the
-/// ARIB additional symbols above the BMP, 🈑 and friends — libass fills in from
-/// fontconfig's fallback.
+/// linked to were on file hosts that have since closed.
+///
+/// A script names one font and one only, so the additional symbols are not
+/// this name's problem to solve: it is a Japanese text font and is missing 414
+/// of the 529 the gaiji tables can emit, which libass fills in per glyph from
+/// fontconfig. What it finds there is the point — install the font
+/// `scripts/build_gaiji_font.py` builds and it finds one face for all of them,
+/// carrying this one's metrics, including the 37 with no Unicode codepoint
+/// that no other font can answer for. See the README.
 ///
 /// The name is the trap. Google Fonts lists the family as *M PLUS Rounded 1c*
 /// and its webfont CSS asks for that, but the `.ttf` you install carries
